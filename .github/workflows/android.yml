@@ -90,6 +90,9 @@ jobs:
           MINIZIP_LIB=$(find $PWD/build-deps/install -name "libminizip*.a" | head -n 1)
           echo "MINIZIP_LIB=$MINIZIP_LIB"
 
+          echo "=== emapp/bundle/sokol/CMakeLists.txt ==="
+          cat emapp/bundle/sokol/CMakeLists.txt || true
+
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
@@ -106,4 +109,4 @@ jobs:
             -DNANOEM_TOOLCHAIN_YAML2PB_LOCATION="${{ steps.host-tools.outputs.yaml2pb-path }}"
 
       - name: Uji Compile
-        run: cmake --build build-android -j$(nproc)
+        run: cmake --build build-android -j$(nproc) -- -k 0
