@@ -25,21 +25,13 @@ jobs:
       - name: Build host tool bin2c
         id: host-bin2c
         run: |
-          BIN2C_SRC=$(find . -maxdepth 4 -iname "bin2c.c" -o -iname "bin2c.cpp" | head -n 1)
-          echo "Ditemukan sumber bin2c: $BIN2C_SRC"
           mkdir -p build-deps/bin
-          if [ -n "$BIN2C_SRC" ]; then
-            if [[ "$BIN2C_SRC" == *.cpp ]]; then
-              g++ -O2 "$BIN2C_SRC" -o "$PWD/build-deps/bin/bin2c"
-            else
-              gcc -O2 "$BIN2C_SRC" -o "$PWD/build-deps/bin/bin2c"
-            fi
-            echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
-          else
-            echo "File bin2c.c/.cpp tidak ditemukan di repositori. Daftar kecocokan:"
-            find . -iname "*bin2c*"
-            exit 1
-          fi
+          gcc -O2 -Idependencies \
+            ./emapp/resources/helpers/bin2c.c \
+            ./dependencies/lz4/lib/lz4.c \
+            ./dependencies/lz4/lib/lz4hc.c \
+            -o "$PWD/build-deps/bin/bin2c"
+          echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
 
       - name: Build minizip untuk Android (arm64-v8a)
         run: |
