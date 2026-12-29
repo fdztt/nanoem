@@ -22,6 +22,25 @@ jobs:
         with:
           ndk-version: r26d
 
+      - name: Build host tool bin2c
+        id: host-bin2c
+        run: |
+          BIN2C_SRC=$(find . -maxdepth 4 -iname "bin2c.c" -o -iname "bin2c.cpp" | head -n 1)
+          echo "Ditemukan sumber bin2c: $BIN2C_SRC"
+          mkdir -p build-deps/bin
+          if [ -n "$BIN2C_SRC" ]; then
+            if [[ "$BIN2C_SRC" == *.cpp ]]; then
+              g++ -O2 "$BIN2C_SRC" -o "$PWD/build-deps/bin/bin2c"
+            else
+              gcc -O2 "$BIN2C_SRC" -o "$PWD/build-deps/bin/bin2c"
+            fi
+            echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
+          else
+            echo "File bin2c.c/.cpp tidak ditemukan di repositori. Daftar kecocokan:"
+            find . -iname "*bin2c*"
+            exit 1
+          fi
+
       - name: Build minizip untuk Android (arm64-v8a)
         run: |
           cmake -S dependencies/minizip -B build-deps/minizip -G Ninja \
@@ -42,7 +61,6 @@ jobs:
             -DCMAKE_INSTALL_PREFIX=$PWD/build-deps/install
           cmake --build build-deps/minizip -j$(nproc)
           cmake --install build-deps/minizip
-          find $PWD/build-deps/install -maxdepth 4
 
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
         run: |
@@ -60,7 +78,8 @@ jobs:
             -DBULLET_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
             -DMINIZIP_INCLUDE_DIR=$PWD/dependencies/minizip \
             -DMINIZIP_LIBRARY_DEBUG="$MINIZIP_LIB" \
-            -DMINIZIP_LIBRARY_RELEASE="$MINIZIP_LIB"
+            -DMINIZIP_LIBRARY_RELEASE="$MINIZIP_LIB" \
+            -DNANOEM_TOOLCHAIN_BIN2C_LOCATION="${{ steps.host-bin2c.outputs.bin2c-path }}"
 
       - name: Uji Compile
         run: cmake --build build-android -j$(nproc)
