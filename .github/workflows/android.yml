@@ -85,10 +85,38 @@ jobs:
           cmake --build build-deps/minizip -j$(nproc)
           cmake --install build-deps/minizip
 
+      - name: Build Bullet3 untuk Android (arm64-v8a)
+        run: |
+          cmake -S dependencies/bullet3 -B build-deps/bullet3 -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_BULLET2_DEMOS=OFF \
+            -DBUILD_CPU_DEMOS=OFF \
+            -DBUILD_EXTRAS=OFF \
+            -DBUILD_OPENGL3_DEMOS=OFF \
+            -DBUILD_UNIT_TESTS=OFF \
+            -DINSTALL_LIBS=ON \
+            -DUSE_GRAPHICAL_BENCHMARK=OFF \
+            -DCMAKE_INSTALL_PREFIX=$PWD/build-deps/install
+          cmake --build build-deps/bullet3 -j$(nproc)
+          cmake --install build-deps/bullet3
+
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
         run: |
           MINIZIP_LIB=$(find $PWD/build-deps/install -name "libminizip*.a" | head -n 1)
+          BULLET_SOFT_BODY=$(find $PWD/build-deps/install -name "libBulletSoftBody*.a" | head -n 1)
+          BULLET_DYNAMICS=$(find $PWD/build-deps/install -name "libBulletDynamics*.a" | head -n 1)
+          BULLET_COLLISION=$(find $PWD/build-deps/install -name "libBulletCollision*.a" | head -n 1)
+          BULLET_LINEAR_MATH=$(find $PWD/build-deps/install -name "libLinearMath*.a" | head -n 1)
+
           echo "MINIZIP_LIB=$MINIZIP_LIB"
+          echo "BULLET_SOFT_BODY=$BULLET_SOFT_BODY"
+          echo "BULLET_DYNAMICS=$BULLET_DYNAMICS"
+          echo "BULLET_COLLISION=$BULLET_COLLISION"
+          echo "BULLET_LINEAR_MATH=$BULLET_LINEAR_MATH"
 
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -100,6 +128,14 @@ jobs:
             -DNANOEM_ENABLE_TBB=OFF \
             -DNANOEM_ENABLE_NANOMSG=OFF \
             -DBULLET_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
+            -DBULLET_SOFT_BODY_LIBRARY_DEBUG="$BULLET_SOFT_BODY" \
+            -DBULLET_SOFT_BODY_LIBRARY_RELEASE="$BULLET_SOFT_BODY" \
+            -DBULLET_DYNAMICS_LIBRARY_DEBUG="$BULLET_DYNAMICS" \
+            -DBULLET_DYNAMICS_LIBRARY_RELEASE="$BULLET_DYNAMICS" \
+            -DBULLET_COLLISION_LIBRARY_DEBUG="$BULLET_COLLISION" \
+            -DBULLET_COLLISION_LIBRARY_RELEASE="$BULLET_COLLISION" \
+            -DBULLET_LINEAR_MATH_LIBRARY_DEBUG="$BULLET_LINEAR_MATH" \
+            -DBULLET_LINEAR_MATH_LIBRARY_RELEASE="$BULLET_LINEAR_MATH" \
             -DMINIZIP_INCLUDE_DIR=$PWD/dependencies/minizip \
             -DMINIZIP_LIBRARY_DEBUG="$MINIZIP_LIB" \
             -DMINIZIP_LIBRARY_RELEASE="$MINIZIP_LIB" \
