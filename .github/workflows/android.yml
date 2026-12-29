@@ -87,12 +87,14 @@ jobs:
 
       - name: Build Bullet3 untuk Android (arm64-v8a)
         run: |
+          sed -i 's/static const T[[:space:]]*zerodummy;/static const T zerodummy = T();/' dependencies/bullet3/src/BulletSoftBody/btSoftBodyInternals.h
           cmake -S dependencies/bullet3 -B build-deps/bullet3 -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-Wno-c++11-narrowing" \
             -DBUILD_DEMOS=OFF \
             -DBUILD_EXTRAS=OFF \
             -DINSTALL_LIBS=ON \
