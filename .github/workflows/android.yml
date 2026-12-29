@@ -97,6 +97,7 @@ jobs:
             -DBUILD_EXTRAS=OFF \
             -DINSTALL_LIBS=ON \
             -DUSE_GRAPHICAL_BENCHMARK=OFF \
+            -DGLUT_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
             -DCMAKE_INSTALL_PREFIX=$PWD/build-deps/install
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
