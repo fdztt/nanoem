@@ -93,11 +93,8 @@ jobs:
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_BULLET2_DEMOS=OFF \
-            -DBUILD_CPU_DEMOS=OFF \
+            -DBUILD_DEMOS=OFF \
             -DBUILD_EXTRAS=OFF \
-            -DBUILD_OPENGL3_DEMOS=OFF \
-            -DBUILD_UNIT_TESTS=OFF \
             -DINSTALL_LIBS=ON \
             -DUSE_GRAPHICAL_BENCHMARK=OFF \
             -DCMAKE_INSTALL_PREFIX=$PWD/build-deps/install
