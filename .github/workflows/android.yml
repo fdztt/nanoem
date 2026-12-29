@@ -25,25 +25,41 @@ jobs:
       - name: Build host tools (bin2c dan yaml2pb)
         id: host-tools
         run: |
-          mkdir -p build-deps/bin
+          mkdir -p build-deps/bin build-deps/obj
 
           # 1. Build bin2c
           gcc -O2 -Idependencies \
             ./emapp/resources/helpers/bin2c.c \
             ./dependencies/lz4/lib/lz4.c \
             ./dependencies/lz4/lib/lz4hc.c \
+            -lm \
             -o "$PWD/build-deps/bin/bin2c"
           echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
 
-          # 2. Tampilkan info helper untuk referensi & build yaml2pb.cc
-          echo "=== emapp/resources/helpers/CMakeLists.txt ==="
-          cat emapp/resources/helpers/CMakeLists.txt
+          # 2. Compile dependency C untuk yaml2pb
+          gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
+            ./dependencies/protobuf-c/protobuf-c/protobuf-c.c \
+            -o build-deps/obj/protobuf-c.o
+          gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
+            ./emapp/src/protoc/common.pb-c.c \
+            -o build-deps/obj/common.pb-c.o
+          gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
+            ./emapp/src/protoc/translation.pb-c.c \
+            -o build-deps/obj/translation.pb-c.o
+          gcc -O2 -Idependencies -c \
+            ./dependencies/lz4/lib/lz4.c \
+            -o build-deps/obj/lz4.o
 
-          echo "=== Mencoba compile yaml2pb.cc ==="
+          # 3. Link yaml2pb
           g++ -O2 -std=c++17 \
             -Idependencies \
-            -Iemapp/resources/include \
+            -Idependencies/protobuf-c \
+            -Iemapp/src \
             ./emapp/resources/helpers/yaml2pb.cc \
+            build-deps/obj/protobuf-c.o \
+            build-deps/obj/common.pb-c.o \
+            build-deps/obj/translation.pb-c.o \
+            build-deps/obj/lz4.o \
             -lyaml-cpp \
             -o "$PWD/build-deps/bin/yaml2pb"
           echo "yaml2pb-path=$PWD/build-deps/bin/yaml2pb" >> $GITHUB_OUTPUT
