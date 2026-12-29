@@ -15,7 +15,7 @@ function(nanoem_emapp_build_sokol_noop)
 endfunction()
 
 function(nanoem_emapp_build_sokol_glcore33)
-  if(NOT (NANOEM_ENABLE_STATIC_BUNDLE_PLUGIN OR (MSVC AND "${NANOEM_TARGET_ARCHITECTURE}" STREQUAL "arm64")))
+  if(NOT (ANDROID OR NANOEM_ENABLE_STATIC_BUNDLE_PLUGIN OR (MSVC AND "${NANOEM_TARGET_ARCHITECTURE}" STREQUAL "arm64")))
     add_library(sokol_glcore33 ${_library_type}
                 ${CMAKE_CURRENT_SOURCE_DIR}/sokol_glcore33.c
                 $<$<BOOL:${WIN32}>:${CMAKE_CURRENT_SOURCE_DIR}/sokol_glcore33.def>)
