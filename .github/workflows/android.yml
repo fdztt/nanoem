@@ -13,8 +13,8 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Install Ninja
-        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Install Ninja dan yaml-cpp (host)
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libyaml-cpp-dev
 
       - name: Setup Android NDK
         uses: nttld/setup-ndk@v1
@@ -27,7 +27,7 @@ jobs:
         run: |
           mkdir -p build-deps/bin
 
-          # 1. Build bin2c (sudah teruji berhasil)
+          # 1. Build bin2c
           gcc -O2 -Idependencies \
             ./emapp/resources/helpers/bin2c.c \
             ./dependencies/lz4/lib/lz4.c \
@@ -35,46 +35,18 @@ jobs:
             -o "$PWD/build-deps/bin/bin2c"
           echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
 
-          # 2. Cari dan build yaml2pb
-          echo "=== Isi emapp/resources/helpers ==="
-          ls -la emapp/resources/helpers/
-          YAML2PB_SRC=$(find . -maxdepth 4 \( -iname "yaml2pb.c" -o -iname "yaml2pb.cpp" \) | head -n 1)
-          echo "Ditemukan sumber yaml2pb: $YAML2PB_SRC"
+          # 2. Tampilkan info helper untuk referensi & build yaml2pb.cc
+          echo "=== emapp/resources/helpers/CMakeLists.txt ==="
+          cat emapp/resources/helpers/CMakeLists.txt
 
-          # Build yaml-cpp untuk host Linux
-          cmake -S dependencies/yaml-cpp -B build-deps/yaml-cpp-host -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DYAML_CPP_BUILD_TESTS=OFF \
-            -DYAML_CPP_BUILD_TOOLS=OFF \
-            -DYAML_CPP_BUILD_CONTRIB=OFF \
-            -DCMAKE_BUILD_TYPE=Release
-          cmake --build build-deps/yaml-cpp-host -j$(nproc)
-          YAML_CPP_LIB=$(find build-deps/yaml-cpp-host -name "libyaml-cpp*.a" | head -n 1)
-          echo "YAML_CPP_LIB=$YAML_CPP_LIB"
-
-          # Compile yaml2pb
-          if [ -n "$YAML2PB_SRC" ]; then
-            if [[ "$YAML2PB_SRC" == *.cpp ]]; then
-              g++ -O2 -std=c++17 \
-                -Idependencies \
-                -Idependencies/yaml-cpp/include \
-                "$YAML2PB_SRC" \
-                "$YAML_CPP_LIB" \
-                -o "$PWD/build-deps/bin/yaml2pb"
-            else
-              gcc -O2 \
-                -Idependencies \
-                -Idependencies/yaml-cpp/include \
-                "$YAML2PB_SRC" \
-                "$YAML_CPP_LIB" \
-                -o "$PWD/build-deps/bin/yaml2pb"
-            fi
-            echo "yaml2pb-path=$PWD/build-deps/bin/yaml2pb" >> $GITHUB_OUTPUT
-          else
-            echo "File yaml2pb tidak ditemukan. Daftar kecocokan:"
-            find . -iname "*yaml2pb*"
-            exit 1
-          fi
+          echo "=== Mencoba compile yaml2pb.cc ==="
+          g++ -O2 -std=c++17 \
+            -Idependencies \
+            -Iemapp/resources/include \
+            ./emapp/resources/helpers/yaml2pb.cc \
+            -lyaml-cpp \
+            -o "$PWD/build-deps/bin/yaml2pb"
+          echo "yaml2pb-path=$PWD/build-deps/bin/yaml2pb" >> $GITHUB_OUTPUT
 
       - name: Build minizip untuk Android (arm64-v8a)
         run: |
