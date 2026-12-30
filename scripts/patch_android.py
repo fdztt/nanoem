@@ -954,3 +954,91 @@ il = il_inc + il.replace(il_target, il_replacement, 1)
 with open("emapp/src/ImageLoader.cc", "w") as f:
     f.write(il)
 print("OK: ImageLoader::load di-patch untuk Android (TEX_OK/TEX_MISS/TEX_DEC_ERR + case-insensitive)")
+
+
+# 11. Patch emapp/src/StringUtils.cc: Konversi UTF-16LE / UTF-8 di Android tanpa ICU
+with open("emapp/src/StringUtils.cc", "r") as f:
+    su = f.read()
+
+old_get_utf8 = """void
+StringUtils::getUtf8String(const char *value, nanoem_rsize_t length, nanoem_codec_type_t codec,
+    nanoem_unicode_string_factory_t *factory, String &result)
+{
+    nanoem_status_t status = NANOEM_STATUS_SUCCESS;
+    nanoem_unicode_string_t *s = nanoemUnicodeStringFactoryCreateStringWithEncoding(
+        factory, reinterpret_cast<const nanoem_u8_t *>(value), length, codec, &status);
+    if (status == NANOEM_STATUS_SUCCESS) {
+        getUtf8String(s, factory, result);
+        nanoemUnicodeStringFactoryDestroyString(factory, s);
+    }
+}"""
+
+new_get_utf8 = """#if defined(__ANDROID__)
+static void
+nanoem_utf16le_to_utf8(const char *value, nanoem_rsize_t length, String &result)
+{
+    result.clear();
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(value);
+    nanoem_rsize_t i = 0;
+    while (i + 1 < length) {
+        uint32_t cp = uint32_t(p[i]) | (uint32_t(p[i + 1]) << 8);
+        i += 2;
+        if (cp == 0) break;
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < length) {
+            uint32_t lo = uint32_t(p[i]) | (uint32_t(p[i + 1]) << 8);
+            if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                i += 2;
+            }
+        }
+        if (cp < 0x80) {
+            result.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            result.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            result.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            result.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            result.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            result.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            result.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+}
+#endif
+
+void
+StringUtils::getUtf8String(const char *value, nanoem_rsize_t length, nanoem_codec_type_t codec,
+    nanoem_unicode_string_factory_t *factory, String &result)
+{
+#if defined(__ANDROID__)
+    if (!value || length == 0) {
+        result.clear();
+        return;
+    }
+    if (codec == NANOEM_CODEC_TYPE_UTF16) {
+        nanoem_utf16le_to_utf8(value, length, result);
+        return;
+    }
+    if (codec == NANOEM_CODEC_TYPE_UTF8) {
+        result.assign(value, length);
+        return;
+    }
+#endif
+    nanoem_status_t status = NANOEM_STATUS_SUCCESS;
+    nanoem_unicode_string_t *s = nanoemUnicodeStringFactoryCreateStringWithEncoding(
+        factory, reinterpret_cast<const nanoem_u8_t *>(value), length, codec, &status);
+    if (status == NANOEM_STATUS_SUCCESS) {
+        getUtf8String(s, factory, result);
+        nanoemUnicodeStringFactoryDestroyString(factory, s);
+    }
+}"""
+
+assert old_get_utf8 in su, "Target getUtf8String di StringUtils.cc tidak ditemukan!"
+su = su.replace(old_get_utf8, new_get_utf8, 1)
+with open("emapp/src/StringUtils.cc", "w") as f:
+    f.write(su)
+print("OK: StringUtils::getUtf8String di-patch untuk konversi UTF-16LE -> UTF-8 di Android")
