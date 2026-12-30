@@ -104,6 +104,13 @@ jobs:
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
 
+      - name: Diagnosa event dan manifest
+        run: |
+          echo "=== sapp/main.cc (baris 115-260) ==="
+          nl -ba sapp/main.cc | sed -n '115,260p'
+          echo "=== FileManager / open file dialog di sapp/ ==="
+          grep -rnE "openFile|FileDialog|IFileManager|TOUCH" sapp/ || true
+
       - name: Patch kode untuk Android runtime
         run: |
           python3 - << 'PYEOF'
