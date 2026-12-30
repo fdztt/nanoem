@@ -675,6 +675,7 @@ for lp in sorted(set(log_targets))[:8]:
     header = r"""
 #if defined(__ANDROID__)
 #include <cstdarg>
+#include <cstdio>
 extern "C" void nanoem_log_line(const char *tag, const char *msg);
 static void nanoem_log_err(const char *tag, const char *fmt, ...) {
     char buf[512];
