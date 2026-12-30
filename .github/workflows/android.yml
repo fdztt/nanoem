@@ -104,15 +104,6 @@ jobs:
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
 
-      - name: Diagnosa inisialisasi
-        run: |
-          echo "=== sapp/src/MainWindow.cc (baris 1-160) ==="
-          nl -ba sapp/src/MainWindow.cc | sed -n '1,160p'
-          echo "=== BaseApplicationService::setup ==="
-          grep -n -A 45 "BaseApplicationService::setup" emapp/src/BaseApplicationService.cc || true
-          echo "=== Pemakaian sapp.plugin.path ==="
-          grep -rn "sapp\.plugin\.path" sapp/ emapp/src/ || true
-
       - name: Patch kode untuk Android runtime
         run: |
           python3 - << 'PYEOF'
@@ -200,6 +191,37 @@ jobs:
           with open("emapp/bundle/sokol/gl3w.c", "w") as f:
               f.write(gl3w)
           print("OK: emapp/bundle/sokol/gl3w.c berhasil di-patch")
+
+          # 4. Patch sapp/src/MainWindow.cc: gunakan sokol_gles3.so pada Android
+          with open("sapp/src/MainWindow.cc", "r") as f:
+              mw = f.read()
+
+          old_mw = (
+              '#elif defined(__APPLE__)\n'
+              '    sokolPath.append("/sokol_metal_macos." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_BGRA8;\n'
+              '#else\n'
+              '    sokolPath.append("/sokol_glcore33." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
+              '#endif'
+          )
+          new_mw = (
+              '#elif defined(__APPLE__)\n'
+              '    sokolPath.append("/sokol_metal_macos." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_BGRA8;\n'
+              '#elif defined(__ANDROID__)\n'
+              '    sokolPath.append("/sokol_gles3." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
+              '#else\n'
+              '    sokolPath.append("/sokol_glcore33." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
+              '#endif'
+          )
+          assert old_mw in mw, "Target patch di MainWindow.cc tidak ditemukan!"
+          mw = mw.replace(old_mw, new_mw, 1)
+          with open("sapp/src/MainWindow.cc", "w") as f:
+              f.write(mw)
+          print("OK: sapp/src/MainWindow.cc berhasil di-patch")
           PYEOF
 
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
