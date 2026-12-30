@@ -104,6 +104,128 @@ jobs:
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
 
+      - name: Patch kode untuk Android runtime
+        run: |
+          python3 - << 'PYEOF'
+          # 1. Patch sapp/main.cc: pakai dladdr untuk mencari folder libnanoem.so (lokasi plugin di APK)
+          with open("sapp/main.cc", "r") as f:
+              content = f.read()
+
+          content = content.replace(
+              '#include "whereami.h"',
+              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>'
+          )
+
+          old_block = """    int executableDirPathSize;
+              wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);
+              MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);
+              executableDirPath.push_back(0);
+              FileUtils::canonicalizePathSeparator(executableDirPath);
+              String pluginDirPath(executableDirPath.data());
+              pluginDirPath.append("/plugins");"""
+
+          new_block = """    int executableDirPathSize = 0;
+          #if defined(__ANDROID__)
+              Dl_info dlInfo = {};
+              if (dladdr(reinterpret_cast<const void *>(&ApplicationState::initialize), &dlInfo) && dlInfo.dli_fname) {
+                  std::strncpy(executablePathBuffer, dlInfo.dli_fname, sizeof(executablePathBuffer) - 1);
+                  const char *lastSlash = std::strrchr(executablePathBuffer, '/');
+                  if (lastSlash) {
+                      executableDirPathSize = static_cast<int>(lastSlash - executablePathBuffer);
+                  }
+              }
+              MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);
+              executableDirPath.push_back(0);
+              FileUtils::canonicalizePathSeparator(executableDirPath);
+              String pluginDirPath(executableDirPath.data());
+          #else
+              wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);
+              if (executableDirPathSize < 0) executableDirPathSize = 0;
+              MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);
+              executableDirPath.push_back(0);
+              FileUtils::canonicalizePathSeparator(executableDirPath);
+              String pluginDirPath(executableDirPath.data());
+              pluginDirPath.append("/plugins");
+          #endif"""
+
+          # Karena Python multiline indentation, kita pakai anchor tanpa indentasi berlebih:
+          old_exact = (
+              "    int executableDirPathSize;\n"
+              "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
+              "    MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);\n"
+              "    executableDirPath.push_back(0);\n"
+              "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
+              "    String pluginDirPath(executableDirPath.data());\n"
+              "    pluginDirPath.append(\"/plugins\");"
+          )
+
+          new_exact = (
+              "    int executableDirPathSize = 0;\n"
+              "#if defined(__ANDROID__)\n"
+              "    Dl_info dlInfo = {};\n"
+              "    static int s_dladdrAnchor = 0;\n"
+              "    if (dladdr(&s_dladdrAnchor, &dlInfo) && dlInfo.dli_fname) {\n"
+              "        std::strncpy(executablePathBuffer, dlInfo.dli_fname, sizeof(executablePathBuffer) - 1);\n"
+              "        const char *lastSlash = std::strrchr(executablePathBuffer, '/');\n"
+              "        if (lastSlash) {\n"
+              "            executableDirPathSize = static_cast<int>(lastSlash - executablePathBuffer);\n"
+              "        }\n"
+              "    }\n"
+              "    MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);\n"
+              "    executableDirPath.push_back(0);\n"
+              "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
+              "    String pluginDirPath(executableDirPath.data());\n"
+              "#else\n"
+              "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
+              "    if (executableDirPathSize < 0) executableDirPathSize = 0;\n"
+              "    MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);\n"
+              "    executableDirPath.push_back(0);\n"
+              "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
+              "    String pluginDirPath(executableDirPath.data());\n"
+              "    pluginDirPath.append(\"/plugins\");\n"
+              "#endif"
+          )
+
+          assert old_exact in content, "Target patch di sapp/main.cc tidak ditemukan!"
+          content = content.replace(old_exact, new_exact, 1)
+          with open("sapp/main.cc", "w") as f:
+              f.write(content)
+          print("OK: sapp/main.cc berhasil di-patch")
+
+          # 2. Patch sapp/src/ApplicationService.cc: gunakan libEGL.so & eglGetProcAddress + null check
+          with open("sapp/src/ApplicationService.cc", "r") as f:
+              svc = f.read()
+
+          old_svc = (
+              '            if (void *handle = bx::dlopen("libGL.so")) {\n'
+              '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
+              '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "glXGetProcAddress"));\n'
+              '                if (!func) {\n'
+              '                    func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "glXGetProcAddressARB"));\n'
+              '                }\n'
+              '                if (func("glDispatchCompute")) {'
+          )
+          new_svc = (
+              '            if (void *handle = bx::dlopen("libEGL.so")) {\n'
+              '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
+              '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "eglGetProcAddress"));\n'
+              '                if (func && func("glDispatchCompute")) {'
+          )
+          assert old_svc in svc, "Target patch di ApplicationService.cc tidak ditemukan!"
+          svc = svc.replace(old_svc, new_svc, 1)
+          with open("sapp/src/ApplicationService.cc", "w") as f:
+              f.write(svc)
+          print("OK: sapp/src/ApplicationService.cc berhasil di-patch")
+
+          # 3. Patch emapp/bundle/sokol/gl3w.c: libGL.so -> libGLESv3.so
+          with open("emapp/bundle/sokol/gl3w.c", "r") as f:
+              gl3w = f.read()
+          gl3w = gl3w.replace('dlopen("libGL.so"', 'dlopen("libGLESv3.so"')
+          with open("emapp/bundle/sokol/gl3w.c", "w") as f:
+              f.write(gl3w)
+          print("OK: emapp/bundle/sokol/gl3w.c berhasil di-patch")
+          PYEOF
+
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
         run: |
           echo "=== Sebelum patch ==="
@@ -117,12 +239,6 @@ jobs:
           BULLET_DYNAMICS=$(find $PWD/build-deps/install -name "libBulletDynamics*.a" | head -n 1)
           BULLET_COLLISION=$(find $PWD/build-deps/install -name "libBulletCollision*.a" | head -n 1)
           BULLET_LINEAR_MATH=$(find $PWD/build-deps/install -name "libLinearMath*.a" | head -n 1)
-
-          echo "MINIZIP_LIB=$MINIZIP_LIB"
-          echo "BULLET_SOFT_BODY=$BULLET_SOFT_BODY"
-          echo "BULLET_DYNAMICS=$BULLET_DYNAMICS"
-          echo "BULLET_COLLISION=$BULLET_COLLISION"
-          echo "BULLET_LINEAR_MATH=$BULLET_LINEAR_MATH"
 
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
@@ -151,13 +267,6 @@ jobs:
 
       - name: Uji Compile
         run: cmake --build build-android -j$(nproc) -- -k 0
-
-      - name: Diagnosa simbol dan dependensi
-        run: |
-          echo "=== sapp/main.cc (baris 1-120) ==="
-          nl -ba sapp/main.cc | sed -n '1,120p'
-          echo "=== sapp/src/ApplicationService.cc (baris 220-265) ==="
-          nl -ba sapp/src/ApplicationService.cc | sed -n '220,265p'
 
       - name: Paketkan menjadi APK (arm64-v8a)
         run: |
