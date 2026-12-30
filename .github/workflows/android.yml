@@ -29,7 +29,6 @@ jobs:
         run: |
           mkdir -p build-deps/bin build-deps/obj
 
-          # 1. Build bin2c
           gcc -O2 -Idependencies \
             ./emapp/resources/helpers/bin2c.c \
             ./dependencies/lz4/lib/lz4.c \
@@ -38,7 +37,6 @@ jobs:
             -o "$PWD/build-deps/bin/bin2c"
           echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
 
-          # 2. Compile dependency C untuk yaml2pb
           gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
             ./dependencies/protobuf-c/protobuf-c/protobuf-c.c \
             -o build-deps/obj/protobuf-c.o
@@ -52,7 +50,6 @@ jobs:
             ./dependencies/lz4/lib/lz4.c \
             -o build-deps/obj/lz4.o
 
-          # 3. Link yaml2pb
           g++ -O2 -std=c++17 \
             -Idependencies \
             -Idependencies/protobuf-c \
@@ -106,18 +103,18 @@ jobs:
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
 
-      - name: Patch kode untuk Android runtime & input
+      - name: Patch kode untuk Android runtime, Winlator input & tekstur
         run: |
           python3 - << 'PYEOF'
-          import os, sys, math
+          import glob
 
-          # 1. Patch sapp/main.cc: dladdr untuk plugin + folder /sdcard/NanoEM + Touch & Virtual Mouse
+          # 1. Patch sapp/main.cc: dladdr + /sdcard/NanoEM + Multi-Touch Isolated Virtual Mouse + Gear Menu
           with open("sapp/main.cc", "r") as f:
               content = f.read()
 
           content = content.replace(
               '#include "whereami.h"',
-              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>\nextern "C" { extern int g_nanoemTouchMode, g_nanoemDragButton; extern float g_nanoemCursorX, g_nanoemCursorY; }'
+              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n}'
           )
 
           old_exact = (
@@ -147,6 +144,7 @@ jobs:
               "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
               "    String pluginDirPath(executableDirPath.data());\n"
               "    mkdir(\"/sdcard/NanoEM\", 0775);\n"
+              "    nanoem_load_layout_json();\n"
               "#else\n"
               "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
               "    if (executableDirPathSize < 0) executableDirPathSize = 0;\n"
@@ -161,168 +159,213 @@ jobs:
           assert old_exact in content, "Target patch di sapp/main.cc tidak ditemukan!"
           content = content.replace(old_exact, new_exact, 1)
 
-          # Virtual mouse
           touch_helper = r"""
           namespace {
-          struct VirtualMouse {
-              bool gesture = false;    /* ada jari menempel */
-              bool button = false;     /* sentuhan dimulai di tombol layar */
-              bool holding = false;    /* tombol mouse sedang ditahan */
-              int fingers = 0;
-              int maxFingers = 0;
-              float startX = 0.0f, startY = 0.0f, lastX = 0.0f, lastY = 0.0f;
-              float travel = 0.0f;
-              int frame = 0, startFrame = 0, tapFrame = -1000, releaseIn = 0;
-              sapp_mousebutton held = SAPP_MOUSEBUTTON_LEFT;
+          enum BtnId {
+              BTN_LMB = 0,
+              BTN_RMB = 1,
+              BTN_MMB = 2,
+              BTN_SCROLL_UP = 3,
+              BTN_SCROLL_DOWN = 4,
+              BTN_SHIFT = 5,
+              BTN_CTRL = 6
           };
-          static VirtualMouse g_vm;
+          struct BtnRect { float x, y, w, h; };
+          static const BtnRect kOrbitRects[7] = {
+              {0.03f, 0.56f, 0.10f, 0.15f},
+              {0.14f, 0.56f, 0.10f, 0.15f},
+              {0.03f, 0.73f, 0.21f, 0.13f},
+              {0.90f, 0.34f, 0.075f, 0.12f},
+              {0.90f, 0.48f, 0.075f, 0.12f},
+              {0.03f, 0.41f, 0.10f, 0.12f},
+              {0.14f, 0.41f, 0.10f, 0.12f}
+          };
+
+          struct IsolatedVM {
+              uint32_t viewportId = 0;
+              bool viewportActive = false;
+              bool viewportMoved = false;
+              float lastX = 0.0f, lastY = 0.0f, startX = 0.0f, startY = 0.0f;
+              uint32_t gearId = 0;
+              bool gearDragging = false;
+              float gearStartX = 0.0f, gearStartY = 0.0f, gearTravel = 0.0f;
+              int btnOwner[7] = {-1,-1,-1,-1,-1,-1,-1};
+              bool btnHeld[7] = {false,false,false,false,false,false,false};
+              int frame = 0, startFrame = 0, tapFrame = -1000, releaseIn = 0;
+              bool cursorDragActive = false;
+              sapp_mousebutton heldMouse = SAPP_MOUSEBUTTON_INVALID;
+          };
+          static IsolatedVM g_vm;
+
+          static inline uint32_t currentMods() {
+              uint32_t m = 0;
+              if (g_nanoemModShift) m |= SAPP_MODIFIER_SHIFT;
+              if (g_nanoemModCtrl)  m |= SAPP_MODIFIER_CTRL;
+              return m;
+          }
 
           static inline Vector2SI32 vmLogical(float x, float y) {
               return Vector2SI32(Vector2(x, y) * inverseDevicePixelRatio());
           }
 
-          static sapp_mousebutton vmDragButton() {
-              return g_nanoemDragButton == 1 ? SAPP_MOUSEBUTTON_RIGHT
-                  : g_nanoemDragButton == 2 ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
-          }
-
-          static Vector2SI32 vmCursor() {
+          static inline Vector2SI32 vmCursorPos() {
               return vmLogical(g_nanoemCursorX * sapp_width(), g_nanoemCursorY * sapp_height());
           }
 
-          static void vmRelease(sapp::MainWindow *window) {
-              if (g_vm.holding) {
-                  const Vector2SI32 pos(g_nanoemTouchMode == 1 ? vmCursor() : vmLogical(g_vm.lastX, g_vm.lastY));
-                  window->handleMouseUp(pos, g_vm.held, 0);
-                  g_vm.holding = false;
+          static int hitButton(float fx, float fy) {
+              for (int i = 0; i < 7; i++) {
+                  if (!g_nanoemBtnVis[i]) continue;
+                  const BtnRect &r = kOrbitRects[i];
+                  if (fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h) return i;
               }
+              return -1;
+          }
+
+          static bool hitGear(float fx, float fy, float aspect) {
+              const float gx = g_nanoemGearX, gy = g_nanoemGearY;
+              const float dx = (fx - gx) * aspect, dy = (fy - gy);
+              return (dx * dx + dy * dy) <= (0.042f * 0.042f);
+          }
+
+          static void releaseHeldMouse(sapp::MainWindow *window) {
+              if (g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID) {
+                  const Vector2SI32 pos = (g_nanoemTouchMode == 1) ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
+                  window->handleMouseUp(pos, g_vm.heldMouse, currentMods());
+                  g_vm.heldMouse = SAPP_MOUSEBUTTON_INVALID;
+              }
+              g_vm.cursorDragActive = false;
               g_vm.releaseIn = 0;
           }
 
-          static void vmPress(sapp::MainWindow *window, const Vector2SI32 &pos, sapp_mousebutton btn) {
-              vmRelease(window);
-              window->handleMouseMove(pos, 0);
-              window->handleMouseDown(pos, btn, 0);
-              g_vm.held = btn;
-              g_vm.holding = true;
+          static void pressHeldMouse(sapp::MainWindow *window, const Vector2SI32 &pos, sapp_mousebutton btn) {
+              releaseHeldMouse(window);
+              window->handleMouseMove(pos, currentMods());
+              window->handleMouseDown(pos, btn, currentMods());
+              g_vm.heldMouse = btn;
           }
 
-          /* dipanggil setiap frame: lepas klik beberapa frame kemudian agar sempat terbaca UI */
           static void vmFrame(sapp::MainWindow *window) {
               g_vm.frame++;
               if (g_vm.releaseIn > 0 && --g_vm.releaseIn == 0) {
-                  vmRelease(window);
+                  releaseHeldMouse(window);
+              }
+              if (g_vm.btnHeld[BTN_SCROLL_UP])   window->handleMouseScroll( 0.4f, currentMods());
+              if (g_vm.btnHeld[BTN_SCROLL_DOWN]) window->handleMouseScroll(-0.4f, currentMods());
+          }
+
+          static void onButtonDown(sapp::MainWindow *window, int btn, int pid) {
+              g_vm.btnOwner[btn] = pid;
+              g_vm.btnHeld[btn] = true;
+              const Vector2SI32 pos = (g_nanoemTouchMode == 1) ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
+              if (btn == BTN_SHIFT) { g_nanoemModShift = 1; return; }
+              if (btn == BTN_CTRL)  { g_nanoemModCtrl  = 1; return; }
+              if (btn == BTN_SCROLL_UP)   { window->handleMouseScroll( 1.2f, currentMods()); return; }
+              if (btn == BTN_SCROLL_DOWN) { window->handleMouseScroll(-1.2f, currentMods()); return; }
+              sapp_mousebutton mb = (btn == BTN_RMB) ? SAPP_MOUSEBUTTON_RIGHT : (btn == BTN_MMB) ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
+              pressHeldMouse(window, pos, mb);
+          }
+
+          static void onButtonUp(sapp::MainWindow *window, int btn, int pid) {
+              if (g_vm.btnOwner[btn] != pid) return;
+              g_vm.btnOwner[btn] = -1;
+              g_vm.btnHeld[btn] = false;
+              if (btn == BTN_SHIFT) { g_nanoemModShift = (g_vm.btnHeld[BTN_SHIFT] ? 1 : 0); return; }
+              if (btn == BTN_CTRL)  { g_nanoemModCtrl  = (g_vm.btnHeld[BTN_CTRL]  ? 1 : 0); return; }
+              if (btn == BTN_LMB || btn == BTN_RMB || btn == BTN_MMB) {
+                  releaseHeldMouse(window);
               }
           }
 
           static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
-              const int count = event->num_touches;
-              if (count < 1) {
-                  return;
-              }
-              float x = 0.0f, y = 0.0f;
-              const int used = count >= 2 ? 2 : 1;
-              for (int i = 0; i < used; i++) {
-                  x += event->touches[i].pos_x / used;
-                  y += event->touches[i].pos_y / used;
-              }
-              const bool cursorMode = g_nanoemTouchMode == 1;
-              switch (event->type) {
-              case SAPP_EVENTTYPE_TOUCHES_BEGAN: {
-                  if (count == 1) {
-                      const float fx = x / event->framebuffer_width, fy = y / event->framebuffer_height;
-                      const bool row = fy > 0.82f && fy < 0.89f;
-                      g_vm.button = row && fx > 0.80f && fx < 0.97f;
-                      if (g_vm.button) {
-                          vmRelease(window);
-                          if (fx > 0.89f) {
-                              g_nanoemTouchMode = 1 - g_nanoemTouchMode;
+              const float fw = (float)event->framebuffer_width, fh = (float)event->framebuffer_height;
+              const float aspect = fh > 0.0f ? (fw / fh) : 1.77f;
+              const bool cursorMode = (g_nanoemTouchMode == 1);
+
+              for (int i = 0; i < event->num_touches; i++) {
+                  const sapp_touchpoint &tp = event->touches[i];
+                  if (!tp.changed) continue;
+                  const int pid = (int)(tp.identifier & 0x7fffffff);
+                  const float fx = tp.pos_x / fw, fy = tp.pos_y / fh;
+
+                  if (event->type == SAPP_EVENTTYPE_TOUCHES_BEGAN) {
+                      if (hitGear(fx, fy, aspect)) {
+                          g_vm.gearId = tp.identifier;
+                          g_vm.gearDragging = true;
+                          g_vm.gearStartX = tp.pos_x;
+                          g_vm.gearStartY = tp.pos_y;
+                          g_vm.gearTravel = 0.0f;
+                          continue;
+                      }
+                      if (g_nanoemGearOpen && fx > 0.66f && fy < 0.72f) {
+                          continue;
+                      }
+                      int b = hitButton(fx, fy);
+                      if (b >= 0) {
+                          onButtonDown(window, b, pid);
+                          continue;
+                      }
+                      if (!g_vm.viewportActive) {
+                          g_vm.viewportId = tp.identifier;
+                          g_vm.viewportActive = true;
+                          g_vm.viewportMoved = false;
+                          g_vm.startX = g_vm.lastX = tp.pos_x;
+                          g_vm.startY = g_vm.lastY = tp.pos_y;
+                          g_vm.startFrame = g_vm.frame;
+                          if (!cursorMode && g_vm.heldMouse == SAPP_MOUSEBUTTON_INVALID) {
+                              sapp_mousebutton mb = g_nanoemDragButton == 1 ? SAPP_MOUSEBUTTON_RIGHT : g_nanoemDragButton == 2 ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
+                              pressHeldMouse(window, vmLogical(tp.pos_x, tp.pos_y), mb);
+                          } else if (cursorMode && (g_vm.frame - g_vm.tapFrame) < 20) {
+                              sapp_mousebutton mb = g_nanoemDragButton == 1 ? SAPP_MOUSEBUTTON_RIGHT : g_nanoemDragButton == 2 ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
+                              pressHeldMouse(window, vmCursorPos(), mb);
+                              g_vm.cursorDragActive = true;
                           }
-                          else if (fx < 0.88f) {
-                              g_nanoemDragButton = (g_nanoemDragButton + 1) % 3;
-                          }
-                          return;
                       }
-                      vmRelease(window);
-                      g_vm.gesture = true;
-                      g_vm.maxFingers = 1;
-                      g_vm.travel = 0.0f;
-                      g_vm.startFrame = g_vm.frame;
-                      g_vm.startX = x;
-                      g_vm.startY = y;
-                      g_vm.lastX = x;
-                      g_vm.lastY = y;
-                      if (!cursorMode) {
-                          vmPress(window, vmLogical(x, y), vmDragButton());
+                  } else if (event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) {
+                      if (g_vm.gearDragging && tp.identifier == g_vm.gearId) {
+                          const float dx = tp.pos_x - g_vm.gearStartX, dy = tp.pos_y - g_vm.gearStartY;
+                          g_vm.gearTravel += std::fabs(dx) + std::fabs(dy);
+                          g_nanoemGearX = std::fmin(std::fmax(tp.pos_x / fw, 0.05f), 0.95f);
+                          g_nanoemGearY = std::fmin(std::fmax(tp.pos_y / fh, 0.06f), 0.94f);
+                          continue;
                       }
-                      else if (g_vm.frame - g_vm.tapFrame < 20) {
-                          /* ketuk dua kali lalu geser = drag */
-                          vmPress(window, vmCursor(), vmDragButton());
-                      }
-                  }
-                  else if (g_vm.gesture) {
-                      vmRelease(window);
-                      g_vm.maxFingers = count;
-                  }
-                  g_vm.fingers = count;
-                  g_vm.lastX = x;
-                  g_vm.lastY = y;
-                  break;
-              }
-              case SAPP_EVENTTYPE_TOUCHES_MOVED: {
-                  if (g_vm.button || !g_vm.gesture) {
-                      return;
-                  }
-                  const float dx = count == g_vm.fingers ? x - g_vm.lastX : 0.0f;
-                  const float dy = count == g_vm.fingers ? y - g_vm.lastY : 0.0f;
-                  g_vm.fingers = count;
-                  g_vm.lastX = x;
-                  g_vm.lastY = y;
-                  g_vm.travel += std::fabs(dx) + std::fabs(dy);
-                  if (count >= 2) {
-                      if (std::fabs(dy) > 0.5f) {
+                      if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
+                          const float dx = tp.pos_x - g_vm.lastX;
+                          const float dy = tp.pos_y - g_vm.lastY;
+                          g_vm.lastX = tp.pos_x;
+                          g_vm.lastY = tp.pos_y;
+                          if (std::hypot(tp.pos_x - g_vm.startX, tp.pos_y - g_vm.startY) > 10.0f) g_vm.viewportMoved = true;
                           if (cursorMode) {
-                              window->handleMouseMove(vmCursor(), 0);
+                              g_nanoemCursorX = std::fmin(std::fmax(g_nanoemCursorX + (dx * g_nanoemSensitivity) / fw, 0.0f), 0.999f);
+                              g_nanoemCursorY = std::fmin(std::fmax(g_nanoemCursorY + (dy * g_nanoemSensitivity) / fh, 0.0f), 0.999f);
+                              window->handleMouseMove(vmCursorPos(), currentMods());
+                          } else {
+                              window->handleMouseMove(vmLogical(tp.pos_x, tp.pos_y), currentMods());
                           }
-                          window->handleMouseScroll(dy * 0.03f, 0);
+                      }
+                  } else if (event->type == SAPP_EVENTTYPE_TOUCHES_ENDED || event->type == SAPP_EVENTTYPE_TOUCHES_CANCELLED) {
+                      if (g_vm.gearDragging && tp.identifier == g_vm.gearId) {
+                          g_vm.gearDragging = false;
+                          if (g_vm.gearTravel < 18.0f && event->type == SAPP_EVENTTYPE_TOUCHES_ENDED) {
+                              g_nanoemGearOpen = 1 - g_nanoemGearOpen;
+                          }
+                          continue;
+                      }
+                      for (int b = 0; b < 7; b++) {
+                          if (g_vm.btnOwner[b] == pid) onButtonUp(window, b, pid);
+                      }
+                      if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
+                          g_vm.viewportActive = false;
+                          const bool isTap = event->type == SAPP_EVENTTYPE_TOUCHES_ENDED && !g_vm.viewportMoved && (g_vm.frame - g_vm.startFrame) < 20;
+                          if (cursorMode && isTap && !g_vm.cursorDragActive && g_vm.heldMouse == SAPP_MOUSEBUTTON_INVALID) {
+                              pressHeldMouse(window, vmCursorPos(), SAPP_MOUSEBUTTON_LEFT);
+                              g_vm.releaseIn = 3;
+                              g_vm.tapFrame = g_vm.frame;
+                          } else if (g_vm.cursorDragActive || (!cursorMode && g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID)) {
+                              const bool anyBtn = g_vm.btnHeld[BTN_LMB] || g_vm.btnHeld[BTN_RMB] || g_vm.btnHeld[BTN_MMB];
+                              if (!anyBtn) g_vm.releaseIn = 3;
+                          }
                       }
                   }
-                  else if (g_vm.maxFingers == 1) {
-                      if (cursorMode) {
-                          g_nanoemCursorX = std::fmin(std::fmax(g_nanoemCursorX + dx * 1.3f / event->framebuffer_width, 0.0f), 0.999f);
-                          g_nanoemCursorY = std::fmin(std::fmax(g_nanoemCursorY + dy * 1.3f / event->framebuffer_height, 0.0f), 0.999f);
-                          window->handleMouseMove(vmCursor(), 0);
-                      }
-                      else {
-                          window->handleMouseMove(vmLogical(x, y), 0);
-                      }
-                  }
-                  break;
-              }
-              case SAPP_EVENTTYPE_TOUCHES_ENDED:
-              case SAPP_EVENTTYPE_TOUCHES_CANCELLED: {
-                  if (count > 1) {
-                      g_vm.fingers = 0;
-                      return;
-                  }
-                  if (g_vm.button || !g_vm.gesture) {
-                      g_vm.button = false;
-                      return;
-                  }
-                  g_vm.gesture = false;
-                  const bool tap = event->type == SAPP_EVENTTYPE_TOUCHES_ENDED && g_vm.travel < 20.0f
-                      && g_vm.frame - g_vm.startFrame < 20;
-                  if (cursorMode && tap && !g_vm.holding) {
-                      vmPress(window, vmCursor(), g_vm.maxFingers >= 2 ? SAPP_MOUSEBUTTON_RIGHT : SAPP_MOUSEBUTTON_LEFT);
-                      g_vm.tapFrame = g_vm.maxFingers >= 2 ? -1000 : g_vm.frame;
-                  }
-                  if (g_vm.holding) {
-                      g_vm.releaseIn = 4;
-                  }
-                  break;
-              }
-              default:
-                  break;
               }
           }
           } // namespace
@@ -344,11 +387,9 @@ jobs:
           content = content.replace("window->draw();", "window->draw();\n        vmFrame(window);", 1)
           assert old_switch_default in content, "Target default switch di sapp/main.cc tidak ditemukan!"
           content = content.replace(old_switch_default, new_switch_default, 1)
-
           content = content.replace("desc.high_dpi = true;", "desc.high_dpi = true;\n    desc.fullscreen = true;")
           with open("sapp/main.cc", "w") as f:
               f.write(content)
-          print("OK: sapp/main.cc berhasil di-patch (Touch + Virtual Mouse + Fullscreen)")
 
           # 2. Patch sapp/src/ApplicationService.cc
           with open("sapp/src/ApplicationService.cc", "r") as f:
@@ -368,11 +409,10 @@ jobs:
               '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "eglGetProcAddress"));\n'
               '                if (func && func("glDispatchCompute")) {'
           )
-          assert old_svc in svc, "Target patch di ApplicationService.cc tidak ditemukan!"
+          assert old_svc in svc
           svc = svc.replace(old_svc, new_svc, 1)
           with open("sapp/src/ApplicationService.cc", "w") as f:
               f.write(svc)
-          print("OK: sapp/src/ApplicationService.cc berhasil di-patch")
 
           # 3. Patch emapp/bundle/sokol/gl3w.c
           with open("emapp/bundle/sokol/gl3w.c", "r") as f:
@@ -380,7 +420,6 @@ jobs:
           gl3w = gl3w.replace('dlopen("libGL.so"', 'dlopen("libGLESv3.so"')
           with open("emapp/bundle/sokol/gl3w.c", "w") as f:
               f.write(gl3w)
-          print("OK: emapp/bundle/sokol/gl3w.c berhasil di-patch")
 
           # 4. Patch sapp/src/MainWindow.cc
           with open("sapp/src/MainWindow.cc", "r") as f:
@@ -406,31 +445,70 @@ jobs:
               '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
               '#endif'
           )
-          assert old_mw in mw, "Target patch di MainWindow.cc tidak ditemukan!"
+          assert old_mw in mw
           mw = mw.replace(old_mw, new_mw, 1)
           with open("sapp/src/MainWindow.cc", "w") as f:
               f.write(mw)
-          print("OK: sapp/src/MainWindow.cc berhasil di-patch")
-          # 5. Kursor dan tombol virtual mouse
-          import glob
+
+          # 5. ImGui Gear Menu + Orbit Layout buttons + Cursor + Save/Load JSON
           targets = [p for p in glob.glob("emapp/src/**/*.cc", recursive=True) if "ImGui::NewFrame();" in open(p).read() and "ImGui::Render();" in open(p).read()]
           assert targets, "File ImGui::Render() tidak ditemukan!"
           path = targets[0]
           with open(path, "r") as f:
               ui = f.read()
-          overlay = """{
+
+          overlay = r"""{
               const ImVec2 size = ImGui::GetIO().DisplaySize;
               ImDrawList *list = ImGui::GetForegroundDrawList();
-              auto drawButton = [&](float left, float right, const char *label) {
-                  const ImVec2 p0(size.x * left, size.y * 0.82f), p1(size.x * right, size.y * 0.89f);
-                  const ImVec2 text = ImGui::CalcTextSize(label);
-                  list->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 200), 6.0f);
-                  list->AddRect(p0, p1, IM_COL32(255, 255, 255, 220), 6.0f);
-                  list->AddText(ImVec2((p0.x + p1.x - text.x) * 0.5f, (p0.y + p1.y - text.y) * 0.5f), IM_COL32(255, 255, 255, 255), label);
+              const ImU32 alpha = (ImU32)(g_nanoemOpacity * 255.0f);
+              struct HudBtn { const char *label; float x, y, w, h; int idx; };
+              const HudBtn hud[7] = {
+                  {"LMB", 0.03f, 0.56f, 0.10f, 0.15f, 0},
+                  {"RMB", 0.14f, 0.56f, 0.10f, 0.15f, 1},
+                  {"MMB", 0.03f, 0.73f, 0.21f, 0.13f, 2},
+                  {"UP",  0.90f, 0.34f, 0.075f, 0.12f, 3},
+                  {"DN",  0.90f, 0.48f, 0.075f, 0.12f, 4},
+                  {"SHF", 0.03f, 0.41f, 0.10f, 0.12f, 5},
+                  {"CTL", 0.14f, 0.41f, 0.10f, 0.12f, 6}
               };
-              static const char *const kButtons[] = { "DRAG: KIRI", "DRAG: KANAN", "DRAG: TENGAH" };
-              drawButton(0.80f, 0.88f, kButtons[g_nanoemDragButton]);
-              drawButton(0.89f, 0.97f, g_nanoemTouchMode == 1 ? "KURSOR" : "SENTUH");
+              for (int i = 0; i < 7; i++) {
+                  if (!g_nanoemBtnVis[i]) continue;
+                  const bool active = (i == 5 && g_nanoemModShift) || (i == 6 && g_nanoemModCtrl);
+                  const ImVec2 p0(size.x * hud[i].x, size.y * hud[i].y);
+                  const ImVec2 p1(size.x * (hud[i].x + hud[i].w), size.y * (hud[i].y + hud[i].h));
+                  const ImVec2 ts = ImGui::CalcTextSize(hud[i].label);
+                  list->AddRectFilled(p0, p1, active ? IM_COL32(60, 140, 255, alpha) : IM_COL32(18, 22, 30, (ImU32)(alpha * 0.85f)), 8.0f);
+                  list->AddRect(p0, p1, IM_COL32(255, 255, 255, alpha), 8.0f, 0, 1.5f);
+                  list->AddText(ImVec2((p0.x + p1.x - ts.x) * 0.5f, (p0.y + p1.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), hud[i].label);
+              }
+              const ImVec2 gc(size.x * g_nanoemGearX, size.y * g_nanoemGearY);
+              list->AddCircleFilled(gc, 26.0f, IM_COL32(24, 28, 36, 230));
+              list->AddCircle(gc, 26.0f, IM_COL32(255, 210, 70, 255), 0, 2.0f);
+              const ImVec2 gs = ImGui::CalcTextSize("CFG");
+              list->AddText(ImVec2(gc.x - gs.x * 0.5f, gc.y - gs.y * 0.5f), IM_COL32(255, 230, 130, 255), "CFG");
+              if (g_nanoemGearOpen) {
+                  ImGui::SetNextWindowPos(ImVec2(size.x * 0.67f, size.y * 0.08f), ImGuiCond_Always);
+                  ImGui::SetNextWindowSize(ImVec2(size.x * 0.30f, size.y * 0.60f), ImGuiCond_Always);
+                  if (ImGui::Begin("Winlator Input Layout", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings)) {
+                      bool cur = (g_nanoemTouchMode == 1);
+                      if (ImGui::Checkbox("Mode Kursor (Virtual)", &cur)) g_nanoemTouchMode = cur ? 1 : 0;
+                      ImGui::SliderFloat("Sensitivitas", &g_nanoemSensitivity, 0.4f, 2.5f);
+                      ImGui::SliderFloat("Opasitas HUD", &g_nanoemOpacity, 0.25f, 1.0f);
+                      const char *names[7] = {"LMB", "RMB", "MMB", "Scroll Up", "Scroll Down", "Shift", "Ctrl"};
+                      for (int i = 0; i < 7; i++) {
+                          bool v = g_nanoemBtnVis[i] != 0;
+                          if (ImGui::Checkbox(names[i], &v)) g_nanoemBtnVis[i] = v ? 1 : 0;
+                      }
+                      if (ImGui::Button("Simpan JSON")) nanoem_save_layout_json();
+                      ImGui::SameLine();
+                      if (ImGui::Button("Reset Orbit")) {
+                          g_nanoemTouchMode = 1; g_nanoemSensitivity = 1.2f; g_nanoemOpacity = 0.85f;
+                          int defVis[7] = {1,1,1,1,1,0,0};
+                          for (int i = 0; i < 7; i++) g_nanoemBtnVis[i] = defVis[i];
+                      }
+                  }
+                  ImGui::End();
+              }
               if (g_nanoemTouchMode == 1) {
                   const ImVec2 c(size.x * g_nanoemCursorX, size.y * g_nanoemCursorY);
                   const ImVec2 a(c.x, c.y + 30.0f), b(c.x + 21.0f, c.y + 21.0f);
@@ -441,15 +519,57 @@ jobs:
           """
           ui = ui.replace("ImGui::NewFrame();", "ImGui::GetStyle().TouchExtraPadding = ImVec2(6.0f, 6.0f);\n        ImGui::NewFrame();", 1)
           ui = ui.replace("ImGui::Render();", overlay + "ImGui::Render();", 1)
+
+          globals_ = r"""
+extern "C" {
+  int g_nanoemTouchMode = 1;
+  int g_nanoemDragButton = 0;
+  int g_nanoemGearOpen = 0;
+  float g_nanoemCursorX = 0.5f;
+  float g_nanoemCursorY = 0.5f;
+  float g_nanoemGearX = 0.93f;
+  float g_nanoemGearY = 0.16f;
+  float g_nanoemSensitivity = 1.2f;
+  float g_nanoemOpacity = 0.85f;
+  int g_nanoemBtnVis[7] = {1, 1, 1, 1, 1, 0, 0};
+  int g_nanoemModShift = 0;
+  int g_nanoemModCtrl = 0;
+  void nanoem_save_layout_json(void) {
+      FILE *fp = std::fopen("/sdcard/NanoEM/input_layout.json", "w");
+      if (!fp) return;
+      std::fprintf(fp, "{\n  \"target\": \"NanoEM Android (ImGui Overlay)\",\n  \"multiTouchIsolation\": true,\n  \"inputMode\": \"%s\",\n  \"preset\": \"orbit\",\n  \"opacity\": %.2f,\n  \"cursorSensitivity\": %.2f,\n  \"buttonsVisible\": [%d,%d,%d,%d,%d,%d,%d]\n}\n",
+          g_nanoemTouchMode == 1 ? "cursor" : "touch", g_nanoemOpacity, g_nanoemSensitivity,
+          g_nanoemBtnVis[0],g_nanoemBtnVis[1],g_nanoemBtnVis[2],g_nanoemBtnVis[3],g_nanoemBtnVis[4],g_nanoemBtnVis[5],g_nanoemBtnVis[6]);
+      std::fclose(fp);
+  }
+  void nanoem_load_layout_json(void) {
+      FILE *fp = std::fopen("/sdcard/NanoEM/input_layout.json", "r");
+      if (!fp) return;
+      char buf[1024] = {0};
+      size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+      std::fclose(fp);
+      if (n == 0) return;
+      if (std::strstr(buf, "\"inputMode\": \"touch\"")) g_nanoemTouchMode = 0;
+      float sens = 0.0f, op = 0.0f;
+      if (const char *p = std::strstr(buf, "\"cursorSensitivity\":")) {
+          if (std::sscanf(p, "\"cursorSensitivity\": %f", &sens) == 1 && sens >= 0.2f && sens <= 5.0f) g_nanoemSensitivity = sens;
+      }
+      if (const char *p = std::strstr(buf, "\"opacity\":")) {
+          if (std::sscanf(p, "\"opacity\": %f", &op) == 1 && op >= 0.1f && op <= 1.0f) g_nanoemOpacity = op;
+      }
+      if (const char *p = std::strstr(buf, "\"buttonsVisible\":")) {
+          int v[7];
+          if (std::sscanf(p, "\"buttonsVisible\": [%d,%d,%d,%d,%d,%d,%d]", &v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6]) == 7) {
+              for (int i = 0; i < 7; i++) g_nanoemBtnVis[i] = v[i] ? 1 : 0;
+          }
+      }
+  }
+}
+"""
           pos = ui.index("\nnamespace ")
-          globals_ = "\nextern \"C\" { int g_nanoemTouchMode = 1; int g_nanoemDragButton = 0; float g_nanoemCursorX = 0.5f; float g_nanoemCursorY = 0.5f; }\n"
           ui = ui[:pos] + globals_ + ui[pos:]
-          with open(path, "w") as f:
-              f.write(ui)
-          print("OK: virtual mouse ditambahkan di", path)
-          # 6. Daftar file di dalam aplikasi untuk Load / Open
-          with open(path, "r") as f:
-              ui = f.read()
+
+          # 6. File browser /sdcard/NanoEM
           browser = r"""    if (g_nanoemDialogType >= 0) {
                   static std::string cwd("/sdcard/NanoEM");
                   const ImVec2 size = ImGui::GetIO().DisplaySize;
@@ -467,25 +587,18 @@ jobs:
                       if (DIR *dir = ::opendir(cwd.c_str())) {
                           const std::string allowed = std::string(";") + g_nanoemDialogExt + ";";
                           while (struct dirent *ent = ::readdir(dir)) {
-                              if (ent->d_name[0] == '.') {
-                                  continue;
-                              }
+                              if (ent->d_name[0] == '.') continue;
                               const bool isDir = ent->d_type == DT_DIR;
                               bool match = isDir;
                               if (const char *dot = std::strrchr(ent->d_name, '.')) {
                                   std::string ext = std::string(";") + (dot + 1) + ";";
-                                  for (size_t i = 0; i < ext.size(); i++) {
-                                      ext[i] = static_cast<char>(::tolower(static_cast<unsigned char>(ext[i])));
-                                  }
+                                  for (size_t i = 0; i < ext.size(); i++) ext[i] = static_cast<char>(::tolower(static_cast<unsigned char>(ext[i])));
                                   match = match || allowed.find(ext) != std::string::npos;
                               }
-                              if (match) {
-                                  entries.push_back(std::make_pair(!isDir, std::string(ent->d_name)));
-                              }
+                              if (match) entries.push_back(std::make_pair(!isDir, std::string(ent->d_name)));
                           }
                           ::closedir(dir);
-                      }
-                      else {
+                      } else {
                           ImGui::TextUnformatted("Folder tidak bisa dibuka. Cek izin akses semua file.");
                       }
                       std::sort(entries.begin(), entries.end());
@@ -496,17 +609,14 @@ jobs:
                                   pickedPath = cwd + "/" + entries[i].second;
                                   pickedType = g_nanoemDialogType;
                                   g_nanoemDialogType = -1;
-                              }
-                              else {
+                              } else {
                                   cwd += "/" + entries[i].second;
                               }
                           }
                       }
                   }
                   ImGui::End();
-                  if (!open) {
-                      g_nanoemDialogType = -1;
-                  }
+                  if (!open) g_nanoemDialogType = -1;
               }
           """
           loader = r"""
@@ -523,7 +633,7 @@ jobs:
           end = "m_applicationPtr->endDefaultPass();"
           i = ui.index(end, i + len(browser)) + len(end)
           ui = ui[:i] + loader + ui[i:]
-          includes = "#include <algorithm>\n#include <cctype>\n#include <cstring>\n#include <string>\n#include <vector>\n#include <dirent.h>\n"
+          includes = "#include <algorithm>\n#include <cctype>\n#include <cstdio>\n#include <cstring>\n#include <string>\n#include <vector>\n#include <dirent.h>\n"
           i = ui.index("#include ")
           ui = ui[:i] + includes + ui[i:]
           i = ui.index("\nnamespace ")
@@ -531,6 +641,7 @@ jobs:
           with open(path, "w") as f:
               f.write(ui)
 
+          # 7. Hook dialog file di BaseApplicationService.cc
           with open("emapp/src/BaseApplicationService.cc", "r") as f:
               app = f.read()
           for name in ["publishQueryOpenSingleFileDialogEvent", "publishQueryOpenMultipleFilesDialogEvent"]:
@@ -542,9 +653,7 @@ jobs:
                   g_nanoemDialogExt[0] = 0;
                   for (StringList::const_iterator it = allowedExtensions.begin(); it != allowedExtensions.end(); ++it) {
                       const int n = snprintf(g_nanoemDialogExt + length, sizeof(g_nanoemDialogExt) - length, "%s;", it->c_str());
-                      if (n < 0 || length + n >= sizeof(g_nanoemDialogExt)) {
-                          break;
-                      }
+                      if (n < 0 || length + n >= sizeof(g_nanoemDialogExt)) break;
                       length += n;
                   }
                   g_nanoemDialogType = static_cast<int>(value);
@@ -557,7 +666,90 @@ jobs:
           app = app[:i] + "\n#include <cstdio>\nextern \"C\" { extern int g_nanoemDialogType; extern char g_nanoemDialogExt[512]; }\n" + app[i:]
           with open("emapp/src/BaseApplicationService.cc", "w") as f:
               f.write(app)
-          print("OK: daftar file Android ditambahkan")
+
+          # 8. Fallback resolusi tekstur case-insensitive pada FileUtils (jika ada)
+          fu_paths = glob.glob("emapp/src/**/FileUtils.cc", recursive=True) + glob.glob("sapp/**/FileUtils.cc", recursive=True)
+          for fp in fu_paths[:1]:
+              with open(fp, "r") as f:
+                  fu = f.read()
+              if "fopen(" in fu and "nanoem_resolve_ci" not in fu:
+                  helper = r"""
+                  #if defined(__ANDROID__)
+                  static std::string nanoem_resolve_ci(const char *rawPath) {
+                      if (!rawPath || !*rawPath) return std::string();
+                      std::string p(rawPath);
+                      for (char &c : p) if (c == '\\') c = '/';
+                      if (::access(p.c_str(), R_OK) == 0) return p;
+                      size_t slash = p.find_last_of('/');
+                      if (slash == std::string::npos) return p;
+                      std::string dirPath = p.substr(0, slash);
+                      std::string base = p.substr(slash + 1);
+                      std::string baseLow = base;
+                      for (char &c : baseLow) c = (char)::tolower((unsigned char)c);
+                      if (DIR *d = ::opendir(dirPath.c_str())) {
+                          while (struct dirent *ent = ::readdir(d)) {
+                              std::string eLow(ent->d_name);
+                              for (char &c : eLow) c = (char)::tolower((unsigned char)c);
+                              if (eLow == baseLow) {
+                                  ::closedir(d);
+                                  return dirPath + "/" + ent->d_name;
+                              }
+                          }
+                          ::closedir(d);
+                      }
+                      return p;
+                  }
+                  #endif
+                  """
+                  fu = "#include <unistd.h>\n#include <dirent.h>\n#include <cctype>\n#include <string>\n" + helper + fu
+                  with open(fp, "w") as f:
+                      f.write(fu)
+
+          # 9. Log diagnostik tekstur, material, dan shader ke logcat + /sdcard/NanoEM/nanoem_debug.log
+          log_targets = (
+              glob.glob("emapp/src/**/*Texture*.cc", recursive=True)
+              + glob.glob("emapp/src/**/*Material*.cc", recursive=True)
+              + glob.glob("emapp/src/**/*Shader*.cc", recursive=True)
+              + glob.glob("emapp/src/**/*Image*.cc", recursive=True)
+          )
+          patched_logs = 0
+          for lp in sorted(set(log_targets))[:8]:
+              with open(lp, "r") as f:
+                  src = f.read()
+              if "nanoem_log_err" in src:
+                  continue
+              header = """
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <cstdio>
+#include <cstdarg>
+static void nanoem_log_err(const char *tag, const char *fmt, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    __android_log_print(ANDROID_LOG_WARN, "NanoEM", "[%s] %s", tag, buf);
+    if (FILE *fp = std::fopen("/sdcard/NanoEM/nanoem_debug.log", "a")) {
+        std::fprintf(fp, "[%s] %s\\n", tag, buf);
+        std::fclose(fp);
+    }
+}
+#endif
+"""
+              src = header + src
+              src = src.replace(
+                  "sg_make_shader(",
+                  '#if defined(__ANDROID__)\n    nanoem_log_err("SHADER", "sg_make_shader called");\n#endif\n    sg_make_shader('
+              )
+              src = src.replace(
+                  "sg_make_image(",
+                  '#if defined(__ANDROID__)\n    nanoem_log_err("IMAGE", "sg_make_image called");\n#endif\n    sg_make_image('
+              )
+              with open(lp, "w") as f:
+                  f.write(src)
+              patched_logs += 1
+          print(f"OK: semua patch selesai (log terpasang di {patched_logs} file)")
           PYEOF
 
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
@@ -581,7 +773,7 @@ jobs:
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS="-DGLM_FORCE_CXX14 -DGLM_HAS_CXX11_STL=1" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-laaudio" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-laaudio -llog" \
             -DNANOEM_ENABLE_TBB=OFF \
             -DNANOEM_ENABLE_NANOMSG=OFF \
             -DBULLET_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
