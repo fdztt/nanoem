@@ -190,7 +190,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 g_vm.gearTravel = 0.0f;
                 continue;
             }
-            if (g_nanoemGearOpen && fx > 0.66f && fy < 0.72f) {
+            if (g_nanoemGearOpen && fx > 0.55f && fx < 0.88f && fy > 0.07f && fy < 0.72f) {
                 continue;
             }
             int b = hitButton(fx, fy);
@@ -384,15 +384,11 @@ overlay = r"""{
     const ImVec2 gs = ImGui::CalcTextSize("CFG");
     list->AddText(ImVec2(gc.x - gs.x * 0.5f, gc.y - gs.y * 0.5f), IM_COL32(255, 230, 130, 255), "CFG");
     if (g_nanoemGearOpen) {
-        const ImVec2 wp0(size.x * 0.67f, size.y * 0.08f);
-        const ImVec2 wp1(size.x * 0.97f, size.y * 0.68f);
-        list->AddRectFilled(wp0, wp1, IM_COL32(18, 22, 30, 240), 10.0f);
-        list->AddRect(wp0, wp1, IM_COL32(255, 210, 70, 255), 10.0f, 0, 2.0f);
-        list->AddText(ImVec2(wp0.x + 14.0f, wp0.y + 12.0f), IM_COL32(255, 230, 130, 255), "Winlator Input Layout");
-        ImGui::SetNextWindowPos(ImVec2(size.x * 0.67f, size.y * 0.08f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(size.x * 0.30f, size.y * 0.60f), ImGuiCond_Always);
+        ImGui::SetNextWindowPos(ImVec2(size.x * 0.56f, size.y * 0.08f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(size.x * 0.31f, size.y * 0.62f), ImGuiCond_Always);
+        ImGui::SetNextWindowBgAlpha(0.94f);
         ImGui::SetNextWindowFocus();
-        if (ImGui::Begin("Winlator Input Layout", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBringToFrontOnFocus)) {
+        if (ImGui::Begin("Winlator Input Layout", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
             bool cur = (g_nanoemTouchMode == 1);
             if (ImGui::Checkbox("Mode Kursor (Virtual)", &cur)) g_nanoemTouchMode = cur ? 1 : 0;
             ImGui::SliderFloat("Sensitivitas", &g_nanoemSensitivity, 0.4f, 2.5f);
