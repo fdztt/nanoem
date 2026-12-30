@@ -131,6 +131,7 @@ jobs:
             -DANDROID_PLATFORM=android-26 \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_FLAGS="-DGLM_FORCE_CXX14 -DGLM_HAS_CXX11_STL=1" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-laaudio" \
             -DNANOEM_ENABLE_TBB=OFF \
             -DNANOEM_ENABLE_NANOMSG=OFF \
             -DBULLET_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
