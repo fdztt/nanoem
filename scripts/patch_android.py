@@ -7,7 +7,7 @@ with open("sapp/main.cc", "r") as f:
 
 content = content.replace(
     '#include "whereami.h"',
-    '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <csignal>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n  void nanoem_log_line(const char *tag, const char *msg);\n}'
+    '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <csignal>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  extern int g_nanoemHold, g_nanoemHudHidden, g_nanoemAction;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n  void nanoem_log_line(const char *tag, const char *msg);\n}'
 )
 
 old_exact = (
@@ -62,17 +62,33 @@ enum BtnId {
     BTN_SCROLL_UP = 3,
     BTN_SCROLL_DOWN = 4,
     BTN_SHIFT = 5,
-    BTN_CTRL = 6
+    BTN_CTRL = 6,
+    BTN_HOLD = 7,
+    BTN_HIDE = 8,
+    BTN_UNDO = 9,
+    BTN_ESC = 17
 };
 struct BtnRect { float x, y, w, h; };
-static const BtnRect kOrbitRects[7] = {
-    {0.03f, 0.56f, 0.10f, 0.15f},
-    {0.14f, 0.56f, 0.10f, 0.15f},
-    {0.03f, 0.73f, 0.21f, 0.13f},
-    {0.90f, 0.34f, 0.075f, 0.12f},
-    {0.90f, 0.48f, 0.075f, 0.12f},
-    {0.03f, 0.41f, 0.10f, 0.12f},
-    {0.14f, 0.41f, 0.10f, 0.12f}
+static const int kBtnCount = 18;
+static const BtnRect kOrbitRects[kBtnCount] = {
+    {0.4520f, 0.775f, 0.056f, 0.100f},
+    {0.5125f, 0.775f, 0.056f, 0.100f},
+    {0.5730f, 0.775f, 0.056f, 0.100f},
+    {0.6940f, 0.775f, 0.056f, 0.100f},
+    {0.7545f, 0.775f, 0.056f, 0.100f},
+    {0.8150f, 0.775f, 0.056f, 0.100f},
+    {0.8755f, 0.775f, 0.056f, 0.100f},
+    {0.6335f, 0.775f, 0.056f, 0.100f},
+    {0.9360f, 0.775f, 0.056f, 0.100f},
+    {0.4520f, 0.885f, 0.056f, 0.100f},
+    {0.5125f, 0.885f, 0.056f, 0.100f},
+    {0.5730f, 0.885f, 0.056f, 0.100f},
+    {0.6335f, 0.885f, 0.056f, 0.100f},
+    {0.6940f, 0.885f, 0.056f, 0.100f},
+    {0.7545f, 0.885f, 0.056f, 0.100f},
+    {0.8150f, 0.885f, 0.056f, 0.100f},
+    {0.8755f, 0.885f, 0.056f, 0.100f},
+    {0.9360f, 0.885f, 0.056f, 0.100f}
 };
 
 struct IsolatedVM {
@@ -83,8 +99,11 @@ struct IsolatedVM {
     uint32_t gearId = 0;
     bool gearDragging = false;
     float gearStartX = 0.0f, gearStartY = 0.0f, gearTravel = 0.0f;
-    int btnOwner[7] = {-1,-1,-1,-1,-1,-1,-1};
-    bool btnHeld[7] = {false,false,false,false,false,false,false};
+    int btnOwner[kBtnCount] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    bool btnHeld[kBtnCount] = {};
+    uint32_t secondId = 0;
+    bool gesture = false, longDone = false;
+    float ax = 0, ay = 0, bx = 0, by = 0, midX = 0, midY = 0, dist = 0;
     int frame = 0, startFrame = 0, tapFrame = -1000, releaseIn = 0;
     bool cursorDragActive = false;
     sapp_mousebutton heldMouse = SAPP_MOUSEBUTTON_INVALID;
@@ -107,8 +126,9 @@ static inline Vector2SI32 vmCursorPos() {
 }
 
 static int hitButton(float fx, float fy) {
-    for (int i = 0; i < 7; i++) {
-        if (!g_nanoemBtnVis[i]) continue;
+    for (int i = 0; i < kBtnCount; i++) {
+        if (g_nanoemHudHidden && i != BTN_HIDE) continue;
+        if (i < 7 && !g_nanoemBtnVis[i]) continue;
         const BtnRect &r = kOrbitRects[i];
         if (fx >= r.x && fx <= r.x + r.w && fy >= r.y && fy <= r.y + r.h) return i;
     }
@@ -200,6 +220,7 @@ static void releaseHeldMouse(sapp::MainWindow *window) {
     }
     g_vm.cursorDragActive = false;
     g_vm.releaseIn = 0;
+    g_nanoemHold = 0;
 }
 
 static void pressHeldMouse(sapp::MainWindow *window, const Vector2SI32 &pos, sapp_mousebutton btn) {
@@ -214,6 +235,12 @@ static void vmFrame(sapp::MainWindow *window) {
     if (g_vm.releaseIn > 0 && --g_vm.releaseIn == 0) {
         releaseHeldMouse(window);
     }
+    if (g_nanoemTouchMode == 1 && g_vm.viewportActive && !g_vm.gesture && !g_vm.longDone && !g_vm.viewportMoved &&
+        g_vm.heldMouse == SAPP_MOUSEBUTTON_INVALID && g_vm.frame - g_vm.startFrame >= 35) {
+        pressHeldMouse(window, vmCursorPos(), SAPP_MOUSEBUTTON_RIGHT);
+        g_vm.releaseIn = 5;
+        g_vm.longDone = true;
+    }
     if (g_vm.btnHeld[BTN_SCROLL_UP])   window->handleMouseScroll( 0.4f, currentMods());
     if (g_vm.btnHeld[BTN_SCROLL_DOWN]) window->handleMouseScroll(-0.4f, currentMods());
 }
@@ -222,6 +249,14 @@ static void onButtonDown(sapp::MainWindow *window, int btn, int pid) {
     g_vm.btnOwner[btn] = pid;
     g_vm.btnHeld[btn] = true;
     const Vector2SI32 pos = (g_nanoemTouchMode == 1) ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
+    if (btn == BTN_HIDE) { g_nanoemHudHidden = !g_nanoemHudHidden; return; }
+    if (btn == BTN_HOLD) {
+        if (g_nanoemHold) { releaseHeldMouse(window); }
+        else { pressHeldMouse(window, pos, SAPP_MOUSEBUTTON_LEFT); g_nanoemHold = 1; }
+        return;
+    }
+    if (btn == BTN_ESC) { window->handleKeyDown(SAPP_KEYCODE_ESCAPE); return; }
+    if (btn >= BTN_UNDO) { g_nanoemAction = btn; return; }
     if (btn == BTN_SHIFT) { g_nanoemModShift = 1; return; }
     if (btn == BTN_CTRL)  { g_nanoemModCtrl  = 1; return; }
     if (btn == BTN_SCROLL_UP)   { window->handleMouseScroll( 1.2f, currentMods()); return; }
@@ -234,6 +269,7 @@ static void onButtonUp(sapp::MainWindow *window, int btn, int pid) {
     if (g_vm.btnOwner[btn] != pid) return;
     g_vm.btnOwner[btn] = -1;
     g_vm.btnHeld[btn] = false;
+    if (btn == BTN_ESC) { window->handleKeyUp(SAPP_KEYCODE_ESCAPE); return; }
     if (btn == BTN_SHIFT) { g_nanoemModShift = (g_vm.btnHeld[BTN_SHIFT] ? 1 : 0); return; }
     if (btn == BTN_CTRL)  { g_nanoemModCtrl  = (g_vm.btnHeld[BTN_CTRL]  ? 1 : 0); return; }
     if (btn == BTN_LMB || btn == BTN_RMB || btn == BTN_MMB) {
@@ -241,10 +277,33 @@ static void onButtonUp(sapp::MainWindow *window, int btn, int pid) {
     }
 }
 
+static void gestureMetrics(float &mx, float &my, float &d) {
+    mx = (g_vm.ax + g_vm.bx) * 0.5f;
+    my = (g_vm.ay + g_vm.by) * 0.5f;
+    d = std::hypot(g_vm.ax - g_vm.bx, g_vm.ay - g_vm.by);
+}
+
 static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
     const float fw = (float)event->framebuffer_width, fh = (float)event->framebuffer_height;
     const float aspect = fh > 0.0f ? (fw / fh) : 1.77f;
     const bool cursorMode = (g_nanoemTouchMode == 1);
+
+    if (g_vm.gesture && event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) {
+        for (int i = 0; i < event->num_touches; i++) {
+            const sapp_touchpoint &tp = event->touches[i];
+            if (tp.identifier == g_vm.viewportId) { g_vm.ax = tp.pos_x; g_vm.ay = tp.pos_y; }
+            else if (tp.identifier == g_vm.secondId) { g_vm.bx = tp.pos_x; g_vm.by = tp.pos_y; }
+        }
+        float mx, my, d;
+        gestureMetrics(mx, my, d);
+        window->handleMouseMove(vmLogical(mx, my), currentMods());
+        if (std::fabs(d - g_vm.dist) > 4.0f) {
+            window->handleMouseScroll((d - g_vm.dist) / fh * 12.0f, currentMods());
+            g_vm.dist = d;
+        }
+        g_vm.midX = mx;
+        g_vm.midY = my;
+    }
 
     for (int i = 0; i < event->num_touches; i++) {
         const sapp_touchpoint &tp = event->touches[i];
@@ -276,6 +335,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 g_vm.startX = g_vm.lastX = tp.pos_x;
                 g_vm.startY = g_vm.lastY = tp.pos_y;
                 g_vm.startFrame = g_vm.frame;
+                g_vm.longDone = false;
                 if (!cursorMode && g_vm.heldMouse == SAPP_MOUSEBUTTON_INVALID) {
                     sapp_mousebutton mb = g_nanoemDragButton == 1 ? SAPP_MOUSEBUTTON_RIGHT : g_nanoemDragButton == 2 ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
                     pressHeldMouse(window, vmLogical(tp.pos_x, tp.pos_y), mb);
@@ -284,6 +344,14 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                     pressHeldMouse(window, vmCursorPos(), mb);
                     g_vm.cursorDragActive = true;
                 }
+            } else if (!g_vm.gesture && !g_nanoemHold) {
+                releaseHeldMouse(window);
+                g_vm.gesture = true;
+                g_vm.secondId = tp.identifier;
+                g_vm.ax = g_vm.lastX; g_vm.ay = g_vm.lastY;
+                g_vm.bx = tp.pos_x; g_vm.by = tp.pos_y;
+                gestureMetrics(g_vm.midX, g_vm.midY, g_vm.dist);
+                pressHeldMouse(window, vmLogical(g_vm.midX, g_vm.midY), SAPP_MOUSEBUTTON_MIDDLE);
             }
         } else if (event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) {
             if (g_vm.gearDragging && tp.identifier == g_vm.gearId) {
@@ -293,7 +361,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 g_nanoemGearY = std::fmin(std::fmax(tp.pos_y / fh, 0.06f), 0.94f);
                 continue;
             }
-            if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
+            if (g_vm.viewportActive && !g_vm.gesture && tp.identifier == g_vm.viewportId) {
                 const float dx = tp.pos_x - g_vm.lastX;
                 const float dy = tp.pos_y - g_vm.lastY;
                 g_vm.lastX = tp.pos_x;
@@ -316,7 +384,14 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 }
                 continue;
             }
-            for (int b = 0; b < 7; b++) {
+            if (g_vm.gesture && (tp.identifier == g_vm.viewportId || tp.identifier == g_vm.secondId)) {
+                window->handleMouseUp(vmLogical(g_vm.midX, g_vm.midY), SAPP_MOUSEBUTTON_MIDDLE, currentMods());
+                g_vm.heldMouse = SAPP_MOUSEBUTTON_INVALID;
+                g_vm.gesture = false;
+                g_vm.viewportActive = false;
+                continue;
+            }
+            for (int b = 0; b < kBtnCount; b++) {
                 if (g_vm.btnOwner[b] == pid) onButtonUp(window, b, pid);
             }
             if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
@@ -326,7 +401,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                     pressHeldMouse(window, vmCursorPos(), SAPP_MOUSEBUTTON_LEFT);
                     g_vm.releaseIn = 5;
                     g_vm.tapFrame = g_vm.frame;
-                } else if (g_vm.cursorDragActive || (!cursorMode && g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID)) {
+                } else if (!g_nanoemHold && (g_vm.cursorDragActive || (!cursorMode && g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID))) {
                     const bool anyBtn = g_vm.btnHeld[BTN_LMB] || g_vm.btnHeld[BTN_RMB] || g_vm.btnHeld[BTN_MMB];
                     if (!anyBtn) g_vm.releaseIn = 5;
                 }
@@ -430,25 +505,38 @@ overlay = r"""{
     const ImVec2 size = ImGui::GetIO().DisplaySize;
     ImDrawList *list = ImGui::GetForegroundDrawList();
     const ImU32 alpha = (ImU32)(g_nanoemOpacity * 255.0f);
-    struct HudBtn { const char *label; float x, y, w, h; int idx; };
-    const HudBtn hud[7] = {
-        {"LMB", 0.03f, 0.56f, 0.10f, 0.15f, 0},
-        {"RMB", 0.14f, 0.56f, 0.10f, 0.15f, 1},
-        {"MMB", 0.03f, 0.73f, 0.21f, 0.13f, 2},
-        {"UP",  0.90f, 0.34f, 0.075f, 0.12f, 3},
-        {"DN",  0.90f, 0.48f, 0.075f, 0.12f, 4},
-        {"SHF", 0.03f, 0.41f, 0.10f, 0.12f, 5},
-        {"CTL", 0.14f, 0.41f, 0.10f, 0.12f, 6}
+    struct HudBtn { const char *label; float x, y; };
+    const HudBtn hud[18] = {
+        {"LMB", 0.4520f, 0.775f},
+        {"RMB", 0.5125f, 0.775f},
+        {"MMB", 0.5730f, 0.775f},
+        {"UP", 0.6940f, 0.775f},
+        {"DN", 0.7545f, 0.775f},
+        {"SHF", 0.8150f, 0.775f},
+        {"CTL", 0.8755f, 0.775f},
+        {"HOLD", 0.6335f, 0.775f},
+        {"HIDE", 0.9360f, 0.775f},
+        {"UNDO", 0.4520f, 0.885f},
+        {"REDO", 0.5125f, 0.885f},
+        {"COPY", 0.5730f, 0.885f},
+        {"PASTE", 0.6335f, 0.885f},
+        {"|<", 0.6940f, 0.885f},
+        {"PREV", 0.7545f, 0.885f},
+        {"PLAY", 0.8150f, 0.885f},
+        {"NEXT", 0.8755f, 0.885f},
+        {"ESC", 0.9360f, 0.885f}
     };
-    for (int i = 0; i < 7; i++) {
-        if (!g_nanoemBtnVis[i]) continue;
-        const bool active = (i == 5 && g_nanoemModShift) || (i == 6 && g_nanoemModCtrl);
+    for (int i = 0; i < 18; i++) {
+        if (g_nanoemHudHidden && i != 8) continue;
+        if (i < 7 && !g_nanoemBtnVis[i]) continue;
+        const char *label = (i == 8 && g_nanoemHudHidden) ? "SHOW" : hud[i].label;
+        const bool active = (i == 5 && g_nanoemModShift) || (i == 6 && g_nanoemModCtrl) || (i == 7 && g_nanoemHold);
         const ImVec2 p0(size.x * hud[i].x, size.y * hud[i].y);
-        const ImVec2 p1(size.x * (hud[i].x + hud[i].w), size.y * (hud[i].y + hud[i].h));
-        const ImVec2 ts = ImGui::CalcTextSize(hud[i].label);
+        const ImVec2 p1(size.x * (hud[i].x + 0.056f), size.y * (hud[i].y + 0.100f));
+        const ImVec2 ts = ImGui::CalcTextSize(label);
         list->AddRectFilled(p0, p1, active ? IM_COL32(60, 140, 255, alpha) : IM_COL32(18, 22, 30, (ImU32)(alpha * 0.85f)), 8.0f);
         list->AddRect(p0, p1, IM_COL32(255, 255, 255, alpha), 8.0f, 0, 1.5f);
-        list->AddText(ImVec2((p0.x + p1.x - ts.x) * 0.5f, (p0.y + p1.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), hud[i].label);
+        list->AddText(ImVec2((p0.x + p1.x - ts.x) * 0.5f, (p0.y + p1.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), label);
     }
     const ImVec2 gc(size.x * g_nanoemGearX, size.y * g_nanoemGearY);
     list->AddCircleFilled(gc, 26.0f, IM_COL32(24, 28, 36, 230));
@@ -541,6 +629,9 @@ extern "C" {
   int g_nanoemBtnVis[7] = {1, 1, 1, 1, 1, 0, 0};
   int g_nanoemModShift = 0;
   int g_nanoemModCtrl = 0;
+  int g_nanoemHold = 0;
+  int g_nanoemHudHidden = 0;
+  int g_nanoemAction = -1;
   const char* nanoem_dir(void) {
       static char dir[256] = "/sdcard/NanoEM";
       static int ready = 0;
@@ -1176,6 +1267,16 @@ static nanoem_u8_t *toCp932(void *, const nanoem_unicode_string_t *string, nanoe
     *length = out.size();
     return static_cast<nanoem_u8_t *>(dup(out, status));
 }
+/* nama bisa NULL, mis. induk dari tulang akar saat PMD diubah ke PMX */
+static nanoem_i32_t hashName(void *, const nanoem_unicode_string_t *string) {
+    uint32_t h = 2166136261u;
+    for (const char *p = reinterpret_cast<const char *>(string); p && *p; p++) h = (h ^ uint8_t(*p)) * 16777619u;
+    return static_cast<nanoem_i32_t>(h);
+}
+static int compareName(void *, const nanoem_unicode_string_t *l, const nanoem_unicode_string_t *r) {
+    if (!l || !r) return l == r ? 0 : (l ? 1 : -1);
+    return std::strcmp(reinterpret_cast<const char *>(l), reinterpret_cast<const char *>(r));
+}
 static void destroyString(void *, nanoem_unicode_string_t *s) { std::free(s); }
 static void destroyBytes(void *, nanoem_u8_t *s) { std::free(s); }
 static void install(nanoem_unicode_string_factory_t *f) {
@@ -1186,6 +1287,8 @@ static void install(nanoem_unicode_string_factory_t *f) {
     nanoemUnicodeStringFactorySetConvertToUtf8Callback(f, toUtf8);
     nanoemUnicodeStringFactorySetConvertToUtf16Callback(f, toUtf16);
     nanoemUnicodeStringFactorySetConvertToCp932Callback(f, toCp932);
+    nanoemUnicodeStringFactorySetHashCallback(f, hashName);
+    nanoemUnicodeStringFactorySetCompareCallback(f, compareName);
     nanoemUnicodeStringFactorySetDestroyStringCallback(f, destroyString);
     nanoemUnicodeStringFactorySetDestroyByteArrayCallback(f, destroyBytes);
 }
@@ -1260,9 +1363,28 @@ saver = r"""
             nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);
             error.notify(project->eventPublisher());
         }"""
+actions = r"""
+        if (g_nanoemAction >= 0 && project) {
+            const int action = g_nanoemAction;
+            g_nanoemAction = -1;
+            const nanoem_frame_index_t frame = project->currentLocalFrameIndex();
+            Error error;
+            switch (action) {
+            case 9: if (project->canUndo()) project->handleUndoAction(); break;
+            case 10: if (project->canRedo()) project->handleRedoAction(); break;
+            case 11: project->handleCopyAction(error); break;
+            case 12: project->handlePasteAction(error); break;
+            case 13: project->seek(0, true); break;
+            case 14: if (frame > 0) project->seek(frame - 1, true); break;
+            case 15: project->togglePlaying(); break;
+            case 16: project->seek(frame + 1, true); break;
+            default: break;
+            }
+            error.notify(project->eventPublisher());
+        }"""
 anchor = loader
 assert anchor in ui, "Target penyimpanan tidak ditemukan!"
-ui = ui.replace(anchor, anchor + saver, 1)
+ui = ui.replace(anchor, anchor + saver + actions, 1)
 i = ui.index("\nnamespace ")
 ui = ui[:i] + '\n#include <ctime>\nextern "C" { int g_nanoemSaveType = -1; char g_nanoemSaveExt[32]; }\n' + ui[i:]
 with open(path, "w") as f:
