@@ -206,7 +206,7 @@ jobs:
                       if (event->num_touches == 1) {
                           const float fx = event->touches[0].pos_x / event->framebuffer_width;
                           const float fy = event->touches[0].pos_y / event->framebuffer_height;
-                          g_modeButtonHeld = fx < 0.09f && fy > 0.45f && fy < 0.55f;
+                          g_modeButtonHeld = fx > 0.89f && fx < 0.97f && fy > 0.82f && fy < 0.89f;
                           if (g_modeButtonHeld) {
                               g_nanoemTouchMode = (g_nanoemTouchMode + 1) % 5;
                               g_touchState.mode = g_nanoemTouchMode;
@@ -239,6 +239,7 @@ jobs:
                           if (g_touchState.mode != VM_SCROLL) {
                               sapp_mousebutton btn = modeToMouseButton(g_touchState.mode);
                               g_touchState.activeButton = btn;
+                              window->handleMouseMove(touchPointToLogical(t0.pos_x, t0.pos_y), event->modifiers);
                               window->handleMouseDown(touchPointToLogical(t0.pos_x, t0.pos_y), btn, event->modifiers);
                           }
                       }
@@ -381,11 +382,12 @@ jobs:
           button = """{
               static const char *const kNames[] = { "TOUCH", "KIRI", "KANAN", "TENGAH", "SCROLL" };
               const ImVec2 size = ImGui::GetIO().DisplaySize;
-              const ImVec2 p0(0.0f, size.y * 0.45f), p1(size.x * 0.09f, size.y * 0.55f);
+              const ImVec2 p0(size.x * 0.89f, size.y * 0.82f), p1(size.x * 0.97f, size.y * 0.89f);
               ImDrawList *list = ImGui::GetForegroundDrawList();
               list->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 180), 6.0f);
               list->AddRect(p0, p1, IM_COL32(255, 255, 255, 220), 6.0f);
-              list->AddText(ImVec2(p0.x + 4.0f, (p0.y + p1.y - ImGui::GetFontSize()) * 0.5f), IM_COL32(255, 255, 255, 255), kNames[g_nanoemTouchMode]);
+              const ImVec2 text = ImGui::CalcTextSize(kNames[g_nanoemTouchMode]);
+              list->AddText(ImVec2((p0.x + p1.x - text.x) * 0.5f, (p0.y + p1.y - text.y) * 0.5f), IM_COL32(255, 255, 255, 255), kNames[g_nanoemTouchMode]);
           }
           """
           ui = ui.replace("ImGui::Render();", button + "ImGui::Render();", 1)
