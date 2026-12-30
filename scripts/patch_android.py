@@ -856,3 +856,101 @@ static void nanoem_log_err(const char *tag, const char *fmt, ...) {
         f.write(src)
     patched_logs += 1
 print(f"OK: semua patch selesai (log terpasang di {patched_logs} file)")
+
+
+# 10. Patch emapp/src/ImageLoader.cc: log TEX_OK/TEX_MISS/TEX_DEC_ERR + resolve backslash/case-insensitive
+with open("emapp/src/ImageLoader.cc", "r") as f:
+    il = f.read()
+
+il_target = """    if (lastChr != '/' && FileUtils::exists(fileURI)) {
+        FileReaderScope scope(nullptr);
+        if (scope.open(fileURI, error)) {
+            ByteArray bytes;
+            FileUtils::read(scope, bytes, error);
+            if (!error.hasReason()) {
+                if (!m_project->isMipmapEnabled()) {
+                    flags &= ~ImageLoader::kFlagsEnableMipmap;
+                }
+                const ImmutableImageContainer container(
+                    filename, bytes, Vector2UI16(), wrap, m_project->maxAnisotropyValue(), flags);
+                imageView = decodeImageContainer(container, drawable, error);
+            }
+        }
+    }"""
+
+il_replacement = """#if defined(__ANDROID__)
+    URI resolvedURI = fileURI;
+    {
+        std::string p(fileURI.absolutePath().c_str());
+        for (size_t i = 0; i < p.size(); i++) if (p[i] == '\\\\') p[i] = '/';
+        if (!FileUtils::exists(URI::createFromFilePath(p.c_str()))) {
+            size_t slash = p.find_last_of('/');
+            if (slash != std::string::npos) {
+                std::string dirPath = p.substr(0, slash);
+                std::string baseLow = p.substr(slash + 1);
+                for (size_t i = 0; i < baseLow.size(); i++) baseLow[i] = static_cast<char>(::tolower(static_cast<unsigned char>(baseLow[i])));
+                if (DIR *d = ::opendir(dirPath.c_str())) {
+                    while (struct dirent *ent = ::readdir(d)) {
+                        std::string eLow(ent->d_name);
+                        for (size_t i = 0; i < eLow.size(); i++) eLow[i] = static_cast<char>(::tolower(static_cast<unsigned char>(eLow[i])));
+                        if (eLow == baseLow) {
+                            p = dirPath + "/" + ent->d_name;
+                            break;
+                        }
+                    }
+                    ::closedir(d);
+                }
+            }
+        }
+        resolvedURI = URI::createFromFilePath(p.c_str());
+    }
+    if (lastChr != '/' && FileUtils::exists(resolvedURI)) {
+        FileReaderScope scope(nullptr);
+        if (scope.open(resolvedURI, error)) {
+            ByteArray bytes;
+            FileUtils::read(scope, bytes, error);
+            if (!error.hasReason()) {
+                if (!m_project->isMipmapEnabled()) {
+                    flags &= ~ImageLoader::kFlagsEnableMipmap;
+                }
+                const ImmutableImageContainer container(
+                    filename, bytes, Vector2UI16(), wrap, m_project->maxAnisotropyValue(), flags);
+                imageView = decodeImageContainer(container, drawable, error);
+                if (imageView) {
+                    nanoem_log_line("TEX_OK", resolvedURI.absolutePath().c_str());
+                } else {
+                    nanoem_log_line("TEX_DEC_ERR", resolvedURI.absolutePath().c_str());
+                }
+            } else {
+                nanoem_log_line("TEX_READ_ERR", resolvedURI.absolutePath().c_str());
+            }
+        } else {
+            nanoem_log_line("TEX_OPEN_ERR", resolvedURI.absolutePath().c_str());
+        }
+    } else if (lastChr != '/') {
+        nanoem_log_line("TEX_MISS", resolvedURI.absolutePath().c_str());
+    }
+#else
+    if (lastChr != '/' && FileUtils::exists(fileURI)) {
+        FileReaderScope scope(nullptr);
+        if (scope.open(fileURI, error)) {
+            ByteArray bytes;
+            FileUtils::read(scope, bytes, error);
+            if (!error.hasReason()) {
+                if (!m_project->isMipmapEnabled()) {
+                    flags &= ~ImageLoader::kFlagsEnableMipmap;
+                }
+                const ImmutableImageContainer container(
+                    filename, bytes, Vector2UI16(), wrap, m_project->maxAnisotropyValue(), flags);
+                imageView = decodeImageContainer(container, drawable, error);
+            }
+        }
+    }
+#endif"""
+
+assert il_target in il, "Target ImageLoader::load tidak ditemukan!"
+il_inc = "#if defined(__ANDROID__)\n#include <cctype>\n#include <dirent.h>\n#include <string>\nextern \"C\" void nanoem_log_line(const char *tag, const char *msg);\n#endif\n"
+il = il_inc + il.replace(il_target, il_replacement, 1)
+with open("emapp/src/ImageLoader.cc", "w") as f:
+    f.write(il)
+print("OK: ImageLoader::load di-patch untuk Android (TEX_OK/TEX_MISS/TEX_DEC_ERR + case-insensitive)")
