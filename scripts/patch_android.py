@@ -194,6 +194,7 @@ static bool handleCfgPanelTouch(float fx, float fy) {
 static void releaseHeldMouse(sapp::MainWindow *window) {
     if (g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID) {
         const Vector2SI32 pos = (g_nanoemTouchMode == 1) ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
+        window->handleMouseMove(pos, currentMods());
         window->handleMouseUp(pos, g_vm.heldMouse, currentMods());
         g_vm.heldMouse = SAPP_MOUSEBUTTON_INVALID;
     }
@@ -278,7 +279,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 if (!cursorMode && g_vm.heldMouse == SAPP_MOUSEBUTTON_INVALID) {
                     sapp_mousebutton mb = g_nanoemDragButton == 1 ? SAPP_MOUSEBUTTON_RIGHT : g_nanoemDragButton == 2 ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
                     pressHeldMouse(window, vmLogical(tp.pos_x, tp.pos_y), mb);
-                } else if (cursorMode && (g_vm.frame - g_vm.tapFrame) < 20) {
+                } else if (cursorMode && (g_vm.frame - g_vm.tapFrame) < 30) {
                     sapp_mousebutton mb = g_nanoemDragButton == 1 ? SAPP_MOUSEBUTTON_RIGHT : g_nanoemDragButton == 2 ? SAPP_MOUSEBUTTON_MIDDLE : SAPP_MOUSEBUTTON_LEFT;
                     pressHeldMouse(window, vmCursorPos(), mb);
                     g_vm.cursorDragActive = true;
@@ -297,7 +298,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 const float dy = tp.pos_y - g_vm.lastY;
                 g_vm.lastX = tp.pos_x;
                 g_vm.lastY = tp.pos_y;
-                if (std::hypot(tp.pos_x - g_vm.startX, tp.pos_y - g_vm.startY) > 10.0f) g_vm.viewportMoved = true;
+                if (std::hypot(tp.pos_x - g_vm.startX, tp.pos_y - g_vm.startY) > 24.0f) g_vm.viewportMoved = true;
                 if (cursorMode) {
                     g_nanoemCursorX = std::fmin(std::fmax(g_nanoemCursorX + (dx * g_nanoemSensitivity) / fw, 0.0f), 0.999f);
                     g_nanoemCursorY = std::fmin(std::fmax(g_nanoemCursorY + (dy * g_nanoemSensitivity) / fh, 0.0f), 0.999f);
@@ -320,14 +321,14 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
             }
             if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
                 g_vm.viewportActive = false;
-                const bool isTap = event->type == SAPP_EVENTTYPE_TOUCHES_ENDED && !g_vm.viewportMoved && (g_vm.frame - g_vm.startFrame) < 20;
+                const bool isTap = event->type == SAPP_EVENTTYPE_TOUCHES_ENDED && !g_vm.viewportMoved && (g_vm.frame - g_vm.startFrame) < 30;
                 if (cursorMode && isTap && !g_vm.cursorDragActive && g_vm.heldMouse == SAPP_MOUSEBUTTON_INVALID) {
                     pressHeldMouse(window, vmCursorPos(), SAPP_MOUSEBUTTON_LEFT);
-                    g_vm.releaseIn = 3;
+                    g_vm.releaseIn = 5;
                     g_vm.tapFrame = g_vm.frame;
                 } else if (g_vm.cursorDragActive || (!cursorMode && g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID)) {
                     const bool anyBtn = g_vm.btnHeld[BTN_LMB] || g_vm.btnHeld[BTN_RMB] || g_vm.btnHeld[BTN_MMB];
-                    if (!anyBtn) g_vm.releaseIn = 3;
+                    if (!anyBtn) g_vm.releaseIn = 5;
                 }
             }
         }
@@ -774,6 +775,39 @@ static FILE* nanoem_fopen_ci(const char *path, const char *mode) {
         fu = fu.replace("FILE *fp = nanoem_fopen_ci(resolved.c_str(), mode);", "FILE *fp = std::fopen(resolved.c_str(), mode);")
         with open(fp, "w") as f:
             f.write(fu)
+
+# 8b. Tambah log TEX_OPEN / fopen di file *Texture*.cc, *Image*.cc, *Model*.cc
+tex_targets = (
+    glob.glob("emapp/src/**/*Texture*.cc", recursive=True)
+    + glob.glob("emapp/src/**/*Image*.cc", recursive=True)
+    + glob.glob("emapp/src/**/*Model*.cc", recursive=True)
+)
+patched_tex = 0
+for tp in sorted(set(tex_targets)):
+    with open(tp, "r") as f:
+        tsrc = f.read()
+    if "nanoem_fopen_tex_log" in tsrc:
+        continue
+    if "fopen(" not in tsrc and "stbi_load" not in tsrc:
+        continue
+    theader = r"""
+#if defined(__ANDROID__)
+#include <cstdio>
+extern "C" void nanoem_log_line(const char *tag, const char *msg);
+static FILE* nanoem_fopen_tex_log(const char *path, const char *mode) {
+    FILE *fp = std::fopen(path, mode);
+    nanoem_log_line(fp ? "TEX_OK" : "TEX_MISS", path ? path : "(null)");
+    return fp;
+}
+#endif
+"""
+    tsrc = theader + tsrc
+    tsrc = tsrc.replace("std::fopen(", "nanoem_fopen_tex_log(").replace("fopen(", "nanoem_fopen_tex_log(")
+    tsrc = tsrc.replace("FILE *fp = nanoem_fopen_tex_log(path, mode);", "FILE *fp = std::fopen(path, mode);")
+    with open(tp, "w") as f:
+        f.write(tsrc)
+    patched_tex += 1
+print(f"OK: hook TEX_OK/TEX_MISS terpasang di {patched_tex} file Model/Texture/Image")
 
 # 9. Log diagnostik tekstur, material, dan shader ke logcat + nanoem_debug.log (dengan flush & fallback)
 log_targets = (
