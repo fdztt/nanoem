@@ -163,6 +163,7 @@ jobs:
           cp build-android/emapp/bundle/sokol/sokol_gles3.so apk-build/lib/arm64-v8a/
           cp build-android/emapp/bundle/sokol/sokol_noop.so apk-build/lib/arm64-v8a/
           cp build-android/emapp/plugins/ssb/plugin_ssb.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/plugins/mp4/plugin_mp4.so apk-build/lib/arm64-v8a/
 
           cat > apk-build/AndroidManifest.xml << 'EOF'
           <?xml version="1.0" encoding="utf-8"?>
