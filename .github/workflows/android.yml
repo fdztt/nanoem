@@ -187,7 +187,7 @@ jobs:
                       android:name="android.app.NativeActivity"
                       android:label="NanoEM"
                       android:exported="true"
-                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:theme="@style/NanoTheme"
                       android:screenOrientation="sensorLandscape"
                       android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
                       <meta-data
@@ -202,13 +202,35 @@ jobs:
           </manifest>
           EOF
 
+
+          # Tema: gambar sampai area kamera (notch) supaya layar penuh dan titik sentuh tidak bergeser
+          mkdir -p apk-build/res/values
+          cat > apk-build/res/values/styles.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="NanoTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+              </style>
+          </resources>
+          EOF
+          mkdir -p apk-build/res/values-v28
+          cat > apk-build/res/values-v28/styles.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="NanoTheme" parent="@android:style/Theme.NoTitleBar.Fullscreen">
+                  <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+              </style>
+          </resources>
+          EOF
+          "$BUILD_TOOLS/aapt2" compile --dir apk-build/res -o apk-build/res.zip
+
           "$BUILD_TOOLS/aapt2" link \
             -I "$ANDROID_JAR" \
             --manifest apk-build/AndroidManifest.xml \
             --version-code "${{ github.run_number }}" \
             --version-name "0.1.${{ github.run_number }}" \
             --replace-version \
-            -o apk-build/nanoem-unsigned.apk
+            -o apk-build/nanoem-unsigned.apk \
+            apk-build/res.zip
 
           (cd apk-build && zip -r nanoem-unsigned.apk lib/)
 
