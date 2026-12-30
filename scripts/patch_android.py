@@ -1213,3 +1213,58 @@ ci = ci.replace(ci_marker, '#if defined(__ANDROID__)\n#include "nanoem_android_c
 with open("emapp/src/CommonInclude.cc", "w") as f:
     f.write(ci)
 print("OK: factory Unicode UTF-8 / UTF-16LE / CP932 terpasang")
+
+
+# 13. Dialog Simpan untuk Android: tanpa keyboard, nama file otomatis di /sdcard/NanoEM/Simpan
+with open("emapp/src/BaseApplicationService.cc", "r") as f:
+    app = f.read()
+head = "BaseApplicationService::EventPublisher::publishQuerySaveFileDialogEvent("
+brace = app.index("\n{\n", app.index(head)) + 3
+save_hook = r"""#if defined(__ANDROID__)
+    {
+        g_nanoemSaveExt[0] = 0;
+        for (StringList::const_iterator it = allowedExtensions.begin(); it != allowedExtensions.end(); ++it) {
+            if (g_nanoemSaveExt[0] == 0 || strcmp(it->c_str(), "nmm") == 0) {
+                snprintf(g_nanoemSaveExt, sizeof(g_nanoemSaveExt), "%s", it->c_str());
+            }
+        }
+        g_nanoemSaveType = static_cast<int>(value);
+        return;
+    }
+#endif
+"""
+app = app[:brace] + save_hook + app[brace:]
+i = app.index("\nnamespace ")
+app = app[:i] + '\n#include <cstring>\nextern "C" { extern int g_nanoemSaveType; extern char g_nanoemSaveExt[32]; }\n' + app[i:]
+with open("emapp/src/BaseApplicationService.cc", "w") as f:
+    f.write(app)
+
+with open(path, "r") as f:
+    ui = f.read()
+saver = r"""
+        if (g_nanoemSaveType >= 0 && project) {
+            const int saveType = g_nanoemSaveType;
+            g_nanoemSaveType = -1;
+            ::mkdir("/sdcard/NanoEM/Simpan", 0775);
+            char savePath[256];
+            const time_t now = ::time(nullptr);
+            struct tm local;
+            ::localtime_r(&now, &local);
+            std::snprintf(savePath, sizeof(savePath), "/sdcard/NanoEM/Simpan/nanoem_%04d%02d%02d_%02d%02d%02d.%s",
+                local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec,
+                g_nanoemSaveExt);
+            Error error;
+            const URI saveURI(URI::createFromFilePath(savePath));
+            const bool saved = project->fileManager()->saveAsFile(
+                saveURI, static_cast<IFileManager::DialogType>(saveType), project, error);
+            nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);
+            error.notify(project->eventPublisher());
+        }"""
+anchor = loader
+assert anchor in ui, "Target penyimpanan tidak ditemukan!"
+ui = ui.replace(anchor, anchor + saver, 1)
+i = ui.index("\nnamespace ")
+ui = ui[:i] + '\n#include <ctime>\nextern "C" { int g_nanoemSaveType = -1; char g_nanoemSaveExt[32]; }\n' + ui[i:]
+with open(path, "w") as f:
+    f.write(ui)
+print("OK: dialog Simpan Android terpasang")
