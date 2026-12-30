@@ -106,7 +106,11 @@ jobs:
 
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
         run: |
-          sed -i 's/add_executable(nanoem_sapp/add_library(nanoem_sapp SHARED/' sapp/CMakeLists.txt
+          echo "=== Sebelum patch ==="
+          grep -n "add_executable" sapp/CMakeLists.txt || true
+          sed -i -E 's/add_executable[[:space:]]*\([[:space:]]*([^[:space:])]+)/add_library(\1 SHARED/' sapp/CMakeLists.txt
+          echo "=== Sesudah patch ==="
+          grep -n "add_library" sapp/CMakeLists.txt || true
 
           MINIZIP_LIB=$(find $PWD/build-deps/install -name "libminizip*.a" | head -n 1)
           BULLET_SOFT_BODY=$(find $PWD/build-deps/install -name "libBulletSoftBody*.a" | head -n 1)
