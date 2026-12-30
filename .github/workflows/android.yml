@@ -154,8 +154,10 @@ jobs:
 
       - name: Diagnosa simbol dan dependensi
         run: |
-          echo "=== Cek pemakaian dlopen / plugins / whereami ==="
-          grep -rnE "dlopen|sokol_gles3|plugins/|wai_get" sapp/ emapp/src/ emapp/bundle/ || true
+          echo "=== sapp/main.cc (baris 1-120) ==="
+          nl -ba sapp/main.cc | sed -n '1,120p'
+          echo "=== sapp/src/ApplicationService.cc (baris 220-265) ==="
+          nl -ba sapp/src/ApplicationService.cc | sed -n '220,265p'
 
       - name: Paketkan menjadi APK (arm64-v8a)
         run: |
