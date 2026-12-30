@@ -1357,6 +1357,12 @@ saver = r"""
             std::snprintf(savePath, sizeof(savePath), "/sdcard/NanoEM/Simpan/nanoem_%04d%02d%02d_%02d%02d%02d.%s",
                 local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec,
                 g_nanoemSaveExt);
+            if (std::strcmp(g_nanoemSaveExt, "mp4") == 0) {
+                ::mkdir("/sdcard/Download", 0775);
+                ::mkdir("/sdcard/Download/mmdvideo", 0775);
+                std::snprintf(savePath, sizeof(savePath), "/sdcard/Download/mmdvideo/nanoem_%04d%02d%02d_%02d%02d%02d.mp4",
+                    local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+            }
             Error error;
             const URI saveURI(URI::createFromFilePath(savePath));
             const bool saved = project->fileManager()->saveAsFile(
@@ -1713,7 +1719,7 @@ struct Encoder {
         return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
     }
 
-    // sumber BGRA (aplikasi sudah menukar R dan B), tujuan NV12
+    // sumber RGBA dari GLES (baris bawah lebih dulu), tujuan NV12
     void convert(const uint8_t *source, uint8_t *dest) const
     {
         const size_t sourceStride = size_t(width) * 4;
@@ -1722,15 +1728,15 @@ struct Encoder {
         uint8_t *uvPlane = dest + size_t(stride) * slice;
         for (int y = 0; y < encodeHeight; y += 2) {
             const int y0 = y + cropY, y1 = y0 + 1;
-            const uint8_t *rows[2] = { source + sourceStride * (yflip ? height - 1 - y0 : y0) + cropX * 4,
-                source + sourceStride * (yflip ? height - 1 - y1 : y1) + cropX * 4 };
+            const uint8_t *rows[2] = { source + sourceStride * (yflip ? y0 : height - 1 - y0) + cropX * 4,
+                source + sourceStride * (yflip ? y1 : height - 1 - y1) + cropX * 4 };
             uint8_t *uv = uvPlane + size_t(stride) * (y / 2);
             for (int x = 0; x < encodeWidth; x += 2) {
                 int sr = 0, sg = 0, sb = 0;
                 for (int j = 0; j < 2; j++) {
                     for (int i = 0; i < 2; i++) {
                         const uint8_t *p = rows[j] + (x + i) * 4;
-                        const int b = p[0], g = p[1], r = p[2];
+                        const int r = p[0], g = p[1], b = p[2];
                         dest[size_t(stride) * (y + j) + x + i] = clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
                         sr += r;
                         sg += g;
@@ -2018,3 +2024,26 @@ print("OK: ekspor video MP4 Android terpasang")
 # nama file hasil ekspor dicatat sebagai permintaan, bukan SAVE_ERR (saveAsFile selalu false untuk callback ekspor)
 _replace_once(path, 'nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);',
     'nanoem_log_line(saveType == IFileManager::kDialogTypeUserCallback ? "EXPORT" : (saved ? "SAVE_OK" : "SAVE_ERR"), savePath);')
+
+
+# 15. Ekspor video: perbaiki gambar gepeng/melebar dan physics terlalu cepat/patah-patah
+# 15a. Saat capture, ukuran layout tidak boleh berubah, jadi gambar tetap dirender seukuran video.
+#      Opsi "viewport aspect ratio" lalu menarik gambar itu mengikuti rasio layar HP -> distorsi.
+_replace_once(cap, "        if (m_viewportAspectRatioEnabled) {\n            const Vector4 layout(",
+    "#if defined(__ANDROID__)\n        m_viewportAspectRatioEnabled = false;\n#endif\n"
+    "        if (m_viewportAspectRatioEnabled) {\n            const Vector4 layout(")
+
+# 15b. Video 60 fps = setengah frame motion (30 fps) per gambar. Kode asli melompatkan physics
+#      1/15 detik tiap dua gambar (2x terlalu cepat). Saat capture, maju 1/60 detik tiap gambar.
+_replace_once("emapp/src/Project.cc",
+    "            const nanoem_f32_t delta =\n"
+    "                frameIndex > seekFrom ? (frameIndex - seekFrom) * fpsRate * physicsSimulationTimeStep() : 0;\n",
+    "            nanoem_f32_t delta =\n"
+    "                frameIndex > seekFrom ? (frameIndex - seekFrom) * fpsRate * physicsSimulationTimeStep() : 0;\n"
+    "#if defined(__ANDROID__)\n"
+    "            if (isViewportCaptured()) {\n"
+    "                const bool advanced = frameIndex > seekFrom || (frameIndex == seekFrom && amount > 0);\n"
+    "                delta = advanced ? physicsSimulationTimeStep() / fpsRate : 0;\n"
+    "            }\n"
+    "#endif\n")
+print("OK: rasio video dan timing physics ekspor diperbaiki")
