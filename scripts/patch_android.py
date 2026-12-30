@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import glob
+import os
 
 # 1. Patch sapp/main.cc: dladdr + /sdcard/NanoEM + Multi-Touch Isolated Virtual Mouse + Direct Foreground CFG Hit-Test
 with open("sapp/main.cc", "r") as f:
@@ -1390,3 +1391,630 @@ ui = ui[:i] + '\n#include <ctime>\nextern "C" { int g_nanoemSaveType = -1; char 
 with open(path, "w") as f:
     f.write(ui)
 print("OK: dialog Simpan Android terpasang")
+
+
+# 14. Ekspor video MP4 di Android
+# 14a. sokol GLES3: tanda tangan sgx_read_pass/sgx_read_image harus sama dengan pemanggilnya
+#      (pass, buffer, data, size). Versi lama tanpa "buffer" membuat glReadPixels menulis ke alamat salah -> crash.
+def _replace_once(path, old, new):
+    with open(path, "r") as f:
+        src = f.read()
+    assert old in src, "Target patch tidak ditemukan di " + path + ": " + old[:60]
+    with open(path, "w") as f:
+        f.write(src.replace(old, new, 1))
+
+gles = "emapp/bundle/sokol/sokol_gles3.c"
+_replace_once(gles, "sgx_read_pass(sg_pass pass, void *data, size_t size)\n{\n",
+    "sgx_read_pass(sg_pass pass, sg_buffer buffer, void *data, size_t size)\n{\n    SOKOL_UNUSED(buffer);\n")
+_replace_once(gles, "sgx_read_image(sg_image image, void *data, size_t size)\n{\n",
+    "sgx_read_image(sg_image image, sg_buffer buffer, void *data, size_t size)\n{\n    SOKOL_UNUSED(buffer);\n")
+
+# 14b. Dialog ekspor: default 720p tanpa MSAA, dan encoder MP4 langsung terpilih
+cap = "emapp/src/internal/CapturingPassState.cc"
+_replace_once(cap, """    , m_resolutionSizeComboIndex(-1)
+{
+}""", """    , m_resolutionSizeComboIndex(-1)
+{
+#if defined(__ANDROID__)
+    m_sampleType = ApplicationMenuBuilder::kMenuItemTypeProjectDisableMSAA;
+    m_resolutionSizeComboIndex = 2; /* 720p */
+#endif
+}""")
+_replace_once(cap, """        ImGui::TextUnformatted("Plugins");
+""", """        ImGui::TextUnformatted("Plugins");
+#if defined(__ANDROID__)
+        for (IFileManager::EncoderPluginList::const_iterator it = plugins.begin(), end = plugins.end();
+             !m_plugin && it != end; ++it) {
+            if (strstr((*it)->name().c_str(), "plugin_mp4")) {
+                m_plugin = *it;
+                m_reloadLayout = true;
+            }
+        }
+#endif
+""")
+
+# 14c. Plugin encoder MP4 (MediaCodec + MediaMuxer)
+os.makedirs("emapp/plugins/mp4", exist_ok=True)
+with open("emapp/plugins/mp4/mp4.cc", "w") as f:
+    f.write(r"""// Encoder MP4 (H.264 + AAC) untuk Android, memakai MediaCodec/MediaMuxer bawaan sistem.
+#include "emapp/sdk/Encoder.h"
+
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <media/NdkMediaMuxer.h>
+
+#include <android/log.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <string>
+#include <vector>
+
+#define MP4_LOG(...) __android_log_print(ANDROID_LOG_WARN, "NanoEM", __VA_ARGS__)
+
+namespace {
+
+const int32_t kColorNV12 = 21; // COLOR_FormatYUV420SemiPlanar
+const uint32_t kFlagCodecConfig = 2;
+const uint32_t kFlagEndOfStream = 4;
+
+struct Sample {
+    bool video;
+    AMediaCodecBufferInfo info;
+    std::vector<uint8_t> data;
+};
+
+struct Encoder {
+    // opsi dari aplikasi
+    uint32_t fps = 60, width = 0, height = 0, yflip = 0, rate = 0, channels = 0, bits = 0;
+    // keadaan ekspor
+    AMediaCodec *video = nullptr, *audio = nullptr;
+    AMediaMuxer *muxer = nullptr;
+    int fd = -1;
+    ssize_t videoTrack = -1, audioTrack = -1;
+    bool started = false, videoDone = false, audioDone = false, failed = false;
+    int encodeWidth = 0, encodeHeight = 0, stride = 0, slice = 0;
+    int64_t lastVideoTime = -1, audioFrames = 0;
+    uint32_t videoSamples = 0;
+    std::vector<uint8_t> pcm;
+    std::vector<Sample> pending;
+    std::string path, reason;
+
+    bool fail(const char *message)
+    {
+        if (!failed) {
+            failed = true;
+            reason = message;
+            MP4_LOG("[MP4] %s", message);
+        }
+        return false;
+    }
+
+    void deleteCodec(AMediaCodec *&codec)
+    {
+        if (codec) {
+            AMediaCodec_stop(codec);
+            AMediaCodec_delete(codec);
+            codec = nullptr;
+        }
+    }
+
+    void release()
+    {
+        deleteCodec(video);
+        deleteCodec(audio);
+        if (muxer) {
+            AMediaMuxer_delete(muxer);
+            muxer = nullptr;
+        }
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+        pcm.clear();
+        pending.clear();
+    }
+
+    static AMediaCodec *createCodec(const char *mime, AMediaFormat *format)
+    {
+        AMediaCodec *codec = AMediaCodec_createEncoderByType(mime);
+        if (codec &&
+            (AMediaCodec_configure(codec, format, nullptr, nullptr, AMEDIACODEC_CONFIGURE_FLAG_ENCODE) != AMEDIA_OK ||
+                AMediaCodec_start(codec) != AMEDIA_OK)) {
+            AMediaCodec_delete(codec);
+            codec = nullptr;
+        }
+        AMediaFormat_delete(format);
+        return codec;
+    }
+
+    bool open(const char *filePath)
+    {
+        release();
+        failed = started = videoDone = audioDone = false;
+        videoTrack = audioTrack = -1;
+        lastVideoTime = -1;
+        audioFrames = 0;
+        videoSamples = 0;
+        reason.clear();
+        path = filePath;
+        // kelipatan 16 supaya cocok dengan encoder hardware; sisanya dipotong dari tepi
+        encodeWidth = static_cast<int>(width & ~15u);
+        encodeHeight = static_cast<int>(height & ~15u);
+        if (encodeWidth < 16 || encodeHeight < 16 || fps == 0) {
+            return fail("Ukuran video tidak valid");
+        }
+        int64_t bitrate = int64_t(encodeWidth) * encodeHeight * fps * 12 / 100;
+        bitrate = bitrate < 2000000 ? 2000000 : (bitrate > 30000000 ? 30000000 : bitrate);
+        AMediaFormat *format = AMediaFormat_new();
+        AMediaFormat_setString(format, "mime", "video/avc");
+        AMediaFormat_setInt32(format, "width", encodeWidth);
+        AMediaFormat_setInt32(format, "height", encodeHeight);
+        AMediaFormat_setInt32(format, "color-format", kColorNV12);
+        AMediaFormat_setInt32(format, "bitrate", static_cast<int32_t>(bitrate));
+        AMediaFormat_setInt32(format, "frame-rate", static_cast<int32_t>(fps));
+        AMediaFormat_setInt32(format, "i-frame-interval", 1);
+        AMediaFormat_setInt32(format, "color-standard", 4); // BT.601
+        AMediaFormat_setInt32(format, "color-range", 2);    // limited
+        video = createCodec("video/avc", format);
+        if (!video) {
+            return fail("Encoder H.264 menolak ukuran ini, pilih 720p");
+        }
+        stride = encodeWidth;
+        slice = encodeHeight;
+        // getInputFormat baru ada di Android 9 (API 28)
+        typedef AMediaFormat *(*GetInputFormat)(AMediaCodec *);
+        if (GetInputFormat getInputFormat =
+                reinterpret_cast<GetInputFormat>(dlsym(RTLD_DEFAULT, "AMediaCodec_getInputFormat"))) {
+            if (AMediaFormat *input = getInputFormat(video)) {
+                int32_t value = 0;
+                if (AMediaFormat_getInt32(input, "stride", &value) && value >= encodeWidth) {
+                    stride = value;
+                }
+                if (AMediaFormat_getInt32(input, "slice-height", &value) && value >= encodeHeight) {
+                    slice = value;
+                }
+                AMediaFormat_delete(input);
+            }
+        }
+        if (rate > 0 && (channels == 1 || channels == 2) && (bits == 8 || bits == 16 || bits == 24)) {
+            AMediaFormat *audioFormat = AMediaFormat_new();
+            AMediaFormat_setString(audioFormat, "mime", "audio/mp4a-latm");
+            AMediaFormat_setInt32(audioFormat, "sample-rate", static_cast<int32_t>(rate));
+            AMediaFormat_setInt32(audioFormat, "channel-count", static_cast<int32_t>(channels));
+            AMediaFormat_setInt32(audioFormat, "bitrate", channels == 2 ? 192000 : 96000);
+            AMediaFormat_setInt32(audioFormat, "aac-profile", 2); // AAC LC
+            AMediaFormat_setInt32(audioFormat, "max-input-size", 16384);
+            audio = createCodec("audio/mp4a-latm", audioFormat);
+            if (!audio) {
+                MP4_LOG("[MP4] format audio tidak didukung, video dibuat tanpa suara");
+            }
+        }
+        fd = ::open(filePath, O_CREAT | O_TRUNC | O_RDWR, 0664);
+        if (fd < 0) {
+            return fail("File tidak bisa dibuat, cek izin penyimpanan");
+        }
+        muxer = AMediaMuxer_new(fd, AMEDIAMUXER_OUTPUT_FORMAT_MPEG_4);
+        if (!muxer) {
+            return fail("MediaMuxer gagal dibuat");
+        }
+        MP4_LOG("[MP4] mulai %dx%d %u fps (stride %d, slice %d) audio=%d", encodeWidth, encodeHeight, fps, stride,
+            slice, audio ? 1 : 0);
+        return true;
+    }
+
+    void write(bool isVideo, const uint8_t *data, const AMediaCodecBufferInfo &info)
+    {
+        if (AMediaMuxer_writeSampleData(muxer, isVideo ? videoTrack : audioTrack, data, &info) != AMEDIA_OK) {
+            fail("Gagal menulis MP4 (penyimpanan penuh?)");
+        }
+        else if (isVideo) {
+            videoSamples++;
+        }
+    }
+
+    // muxer baru boleh dimulai setelah semua track diketahui
+    void startMuxer()
+    {
+        if (started || videoTrack < 0 || (audio && audioTrack < 0)) {
+            return;
+        }
+        if (AMediaMuxer_start(muxer) != AMEDIA_OK) {
+            fail("MediaMuxer gagal dimulai");
+            return;
+        }
+        started = true;
+        for (size_t i = 0; i < pending.size(); i++) {
+            const Sample &s = pending[i];
+            if (s.video || audioTrack >= 0) {
+                write(s.video, s.data.data(), s.info);
+            }
+        }
+        pending.clear();
+    }
+
+    void dropAudio()
+    {
+        MP4_LOG("[MP4] tidak ada data audio, video dibuat tanpa suara");
+        deleteCodec(audio);
+        startMuxer();
+    }
+
+    void drain(bool isVideo, int64_t timeoutUs)
+    {
+        AMediaCodec *codec = isVideo ? video : audio;
+        bool &done = isVideo ? videoDone : audioDone;
+        while (codec && !done) {
+            AMediaCodecBufferInfo info;
+            const ssize_t index = AMediaCodec_dequeueOutputBuffer(codec, &info, timeoutUs);
+            if (index == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                if (!started) {
+                    AMediaFormat *format = AMediaCodec_getOutputFormat(codec);
+                    ssize_t &track = isVideo ? videoTrack : audioTrack;
+                    track = AMediaMuxer_addTrack(muxer, format);
+                    AMediaFormat_delete(format);
+                    if (track < 0) {
+                        fail("Track MP4 gagal ditambahkan");
+                        break;
+                    }
+                    startMuxer();
+                }
+            }
+            else if (index == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                continue;
+            }
+            else if (index >= 0) {
+                size_t capacity = 0;
+                const uint8_t *buffer = AMediaCodec_getOutputBuffer(codec, index, &capacity);
+                if (buffer && info.size > 0 && !(info.flags & kFlagCodecConfig)) {
+                    if (started) {
+                        write(isVideo, buffer + info.offset, info);
+                    }
+                    else {
+                        Sample sample;
+                        sample.video = isVideo;
+                        sample.info = info;
+                        sample.info.offset = 0;
+                        sample.data.assign(buffer + info.offset, buffer + info.offset + info.size);
+                        pending.push_back(sample);
+                    }
+                }
+                done = (info.flags & kFlagEndOfStream) != 0;
+                AMediaCodec_releaseOutputBuffer(codec, index, false);
+            }
+            else {
+                break; // belum ada keluaran
+            }
+        }
+    }
+
+    // tunggu buffer masukan sambil terus mengosongkan keluaran
+    ssize_t acquireInput(AMediaCodec *codec)
+    {
+        for (int i = 0; i < 500 && !failed; i++) {
+            const ssize_t index = AMediaCodec_dequeueInputBuffer(codec, 10000);
+            if (index >= 0) {
+                return index;
+            }
+            drain(true, 0);
+            drain(false, 0);
+        }
+        fail("Encoder tidak merespons");
+        return -1;
+    }
+
+    static uint8_t clamp(int v)
+    {
+        return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
+    }
+
+    // sumber BGRA (aplikasi sudah menukar R dan B), tujuan NV12
+    void convert(const uint8_t *source, uint8_t *dest) const
+    {
+        const size_t sourceStride = size_t(width) * 4;
+        const int cropX = (static_cast<int>(width) - encodeWidth) / 2;
+        const int cropY = (static_cast<int>(height) - encodeHeight) / 2;
+        uint8_t *uvPlane = dest + size_t(stride) * slice;
+        for (int y = 0; y < encodeHeight; y += 2) {
+            const int y0 = y + cropY, y1 = y0 + 1;
+            const uint8_t *rows[2] = { source + sourceStride * (yflip ? height - 1 - y0 : y0) + cropX * 4,
+                source + sourceStride * (yflip ? height - 1 - y1 : y1) + cropX * 4 };
+            uint8_t *uv = uvPlane + size_t(stride) * (y / 2);
+            for (int x = 0; x < encodeWidth; x += 2) {
+                int sr = 0, sg = 0, sb = 0;
+                for (int j = 0; j < 2; j++) {
+                    for (int i = 0; i < 2; i++) {
+                        const uint8_t *p = rows[j] + (x + i) * 4;
+                        const int b = p[0], g = p[1], r = p[2];
+                        dest[size_t(stride) * (y + j) + x + i] = clamp(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+                        sr += r;
+                        sg += g;
+                        sb += b;
+                    }
+                }
+                sr /= 4;
+                sg /= 4;
+                sb /= 4;
+                uv[x] = clamp(((-38 * sr - 74 * sg + 112 * sb + 128) >> 8) + 128);
+                uv[x + 1] = clamp(((112 * sr - 94 * sg - 18 * sb + 128) >> 8) + 128);
+            }
+        }
+    }
+
+    bool encodeVideo(uint32_t frameIndex, const uint8_t *data, size_t size)
+    {
+        if (failed || !video || !muxer) {
+            return fail("Encoder belum dibuka");
+        }
+        if (size < size_t(width) * height * 4) {
+            return fail("Data frame tidak lengkap");
+        }
+        const ssize_t index = acquireInput(video);
+        if (index < 0) {
+            return false;
+        }
+        size_t capacity = 0;
+        uint8_t *buffer = AMediaCodec_getInputBuffer(video, index, &capacity);
+        const size_t length = size_t(stride) * slice + size_t(stride) * (encodeHeight / 2);
+        if (!buffer || capacity < length) {
+            return fail("Buffer encoder terlalu kecil, pilih 720p");
+        }
+        convert(data, buffer);
+        lastVideoTime = int64_t(frameIndex) * 1000000 / fps;
+        if (AMediaCodec_queueInputBuffer(video, index, 0, length, lastVideoTime, 0) != AMEDIA_OK) {
+            return fail("Gagal mengirim frame ke encoder");
+        }
+        drain(true, 0);
+        drain(false, 0);
+        // pengaman bila audio dimuat tetapi sampelnya kosong
+        if (audio && audioTrack < 0 && audioFrames == 0 && pcm.empty() && pending.size() > 90) {
+            dropAudio();
+        }
+        return !failed;
+    }
+
+    void feedAudio()
+    {
+        const size_t block = channels * 2;
+        size_t offset = 0;
+        while (!failed && audio && pcm.size() - offset >= block) {
+            const ssize_t index = acquireInput(audio);
+            if (index < 0) {
+                break;
+            }
+            size_t capacity = 0;
+            uint8_t *buffer = AMediaCodec_getInputBuffer(audio, index, &capacity);
+            size_t length = pcm.size() - offset;
+            length = length > capacity ? capacity : length;
+            length = length > 16384 ? 16384 : length;
+            length -= length % block;
+            if (!buffer || length == 0) {
+                fail("Buffer audio tidak valid");
+                break;
+            }
+            memcpy(buffer, pcm.data() + offset, length);
+            AMediaCodec_queueInputBuffer(audio, index, 0, length, audioFrames * 1000000 / rate, 0);
+            audioFrames += length / block;
+            offset += length;
+            drain(false, 0);
+        }
+        pcm.erase(pcm.begin(), pcm.begin() + offset);
+    }
+
+    bool encodeAudio(const uint8_t *data, size_t size)
+    {
+        if (!failed && audio) {
+            if (bits == 16) {
+                pcm.insert(pcm.end(), data, data + size);
+            }
+            else if (bits == 24) {
+                for (size_t i = 0; i + 2 < size; i += 3) {
+                    pcm.push_back(data[i + 1]);
+                    pcm.push_back(data[i + 2]);
+                }
+            }
+            else {
+                for (size_t i = 0; i < size; i++) {
+                    pcm.push_back(0);
+                    pcm.push_back(static_cast<uint8_t>(data[i] - 128));
+                }
+            }
+            feedAudio();
+        }
+        return !failed;
+    }
+
+    void signalEnd(AMediaCodec *codec, int64_t time)
+    {
+        const ssize_t index = codec ? acquireInput(codec) : -1;
+        if (index >= 0) {
+            AMediaCodec_queueInputBuffer(codec, index, 0, 0, time, kFlagEndOfStream);
+        }
+    }
+
+    bool close()
+    {
+        if (!muxer) {
+            release();
+            return !failed;
+        }
+        if (audio && audioFrames == 0 && pcm.empty()) {
+            dropAudio();
+        }
+        if (audio) {
+            feedAudio();
+            signalEnd(audio, rate ? audioFrames * 1000000 / rate : 0);
+        }
+        signalEnd(video, lastVideoTime + 1000000 / fps);
+        for (int i = 0; i < 500 && !failed && (!videoDone || (audio && !audioDone)); i++) {
+            drain(true, 5000);
+            drain(false, 5000);
+        }
+        if (!started && audio && audioTrack < 0) {
+            dropAudio();
+        }
+        if (started && AMediaMuxer_stop(muxer) != AMEDIA_OK) {
+            fail("MP4 gagal difinalisasi");
+        }
+        if (videoSamples == 0) {
+            fail("Tidak ada frame yang berhasil direkam");
+            ::unlink(path.c_str());
+        }
+        MP4_LOG("[MP4] selesai, %u frame: %s", videoSamples, path.c_str());
+        release();
+        rate = channels = bits = 0;
+        return !failed;
+    }
+};
+
+Encoder *cast(nanoem_application_plugin_encoder_t *p)
+{
+    return reinterpret_cast<Encoder *>(p);
+}
+
+void report(nanoem_i32_t *status, bool succeeded)
+{
+    if (status) {
+        *status = succeeded ? NANOEM_APPLICATION_PLUGIN_STATUS_SUCCESS
+                            : NANOEM_APPLICATION_PLUGIN_STATUS_ERROR_REFER_REASON;
+    }
+}
+
+} // namespace
+
+#define MP4_API extern "C" __attribute__((visibility("default")))
+
+MP4_API nanoem_u32_t nanoemApplicationPluginEncoderGetABIVersion(void)
+{
+    return NANOEM_APPLICATION_PLUGIN_ENCODER_ABI_VERSION;
+}
+
+MP4_API void nanoemApplicationPluginEncoderInitialize(void)
+{
+}
+
+MP4_API nanoem_application_plugin_encoder_t *nanoemApplicationPluginEncoderCreate()
+{
+    return reinterpret_cast<nanoem_application_plugin_encoder_t *>(new Encoder());
+}
+
+MP4_API int nanoemApplicationPluginEncoderOpen(
+    nanoem_application_plugin_encoder_t *encoder, const char *filePath, nanoem_i32_t *status)
+{
+    const bool succeeded = encoder && filePath && cast(encoder)->open(filePath);
+    if (!succeeded && encoder) {
+        cast(encoder)->release();
+    }
+    report(status, succeeded);
+    return succeeded;
+}
+
+MP4_API void nanoemApplicationPluginEncoderSetOption(nanoem_application_plugin_encoder_t *encoder, nanoem_u32_t key,
+    const void *value, nanoem_u32_t size, nanoem_i32_t *status)
+{
+    if (encoder && value && size == sizeof(nanoem_u32_t)) {
+        Encoder *self = cast(encoder);
+        const nanoem_u32_t v = *static_cast<const nanoem_u32_t *>(value);
+        switch (key) {
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_FPS:
+            self->fps = v;
+            break;
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_AUDIO_NUM_FREQUENCY:
+            self->rate = v;
+            break;
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_AUDIO_NUM_CHANNELS:
+            self->channels = v;
+            break;
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_AUDIO_NUM_BITS:
+            self->bits = v;
+            break;
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_VIDEO_WIDTH:
+            self->width = v;
+            break;
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_VIDEO_HEIGHT:
+            self->height = v;
+            break;
+        case NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_VIDEO_YFLIP:
+            self->yflip = v;
+            break;
+        default:
+            break;
+        }
+    }
+    report(status, true);
+}
+
+MP4_API void nanoemApplicationPluginEncoderEncodeAudioFrame(nanoem_application_plugin_encoder_t *encoder,
+    nanoem_frame_index_t, const nanoem_u8_t *data, nanoem_u32_t size, nanoem_i32_t *status)
+{
+    report(status, encoder && data && cast(encoder)->encodeAudio(data, size));
+}
+
+MP4_API void nanoemApplicationPluginEncoderEncodeVideoFrame(nanoem_application_plugin_encoder_t *encoder,
+    nanoem_frame_index_t frameIndex, const nanoem_u8_t *data, nanoem_u32_t size, nanoem_i32_t *status)
+{
+    report(status, encoder && data && cast(encoder)->encodeVideo(frameIndex, data, size));
+}
+
+MP4_API void nanoemApplicationPluginEncoderInterrupt(nanoem_application_plugin_encoder_t *encoder, nanoem_i32_t *status)
+{
+    if (encoder) {
+        cast(encoder)->close();
+    }
+    report(status, true);
+}
+
+MP4_API const char *const *nanoemApplicationPluginEncoderGetAllAvailableVideoFormatExtensions(
+    const nanoem_application_plugin_encoder_t *, nanoem_u32_t *length)
+{
+    static const char *const kExtensions[] = { "mp4" };
+    *length = 1;
+    return kExtensions;
+}
+
+MP4_API const char *nanoemApplicationPluginEncoderGetFailureReason(const nanoem_application_plugin_encoder_t *encoder)
+{
+    return encoder ? reinterpret_cast<const Encoder *>(encoder)->reason.c_str() : "";
+}
+
+MP4_API const char *nanoemApplicationPluginEncoderGetRecoverySuggestion(const nanoem_application_plugin_encoder_t *)
+{
+    return "Coba resolusi 720p dan lihat /sdcard/NanoEM/nanoem_debug.log";
+}
+
+MP4_API int nanoemApplicationPluginEncoderClose(nanoem_application_plugin_encoder_t *encoder, nanoem_i32_t *status)
+{
+    const bool succeeded = encoder && cast(encoder)->close();
+    report(status, succeeded);
+    return succeeded;
+}
+
+MP4_API void nanoemApplicationPluginEncoderDestroy(nanoem_application_plugin_encoder_t *encoder)
+{
+    if (encoder) {
+        cast(encoder)->release();
+        delete cast(encoder);
+    }
+}
+
+MP4_API void nanoemApplicationPluginEncoderTerminate(void)
+{
+}
+""")
+with open("emapp/plugins/mp4/CMakeLists.txt", "w") as f:
+    f.write("""add_library(plugin_mp4 SHARED mp4.cc)
+target_include_directories(plugin_mp4 PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/emapp/include)
+target_link_libraries(plugin_mp4 mediandk log dl)
+set_target_properties(plugin_mp4 PROPERTIES OUTPUT_NAME plugin_mp4 PREFIX "" DEFINE_SYMBOL "")
+""")
+with open("emapp/plugins/CMakeLists.txt", "a") as f:
+    f.write("\nif(ANDROID)\n  add_subdirectory(mp4)\nendif()\n")
+print("OK: ekspor video MP4 Android terpasang")
+# nama file hasil ekspor dicatat sebagai permintaan, bukan SAVE_ERR (saveAsFile selalu false untuk callback ekspor)
+_replace_once(path, 'nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);',
+    'nanoem_log_line(saveType == IFileManager::kDialogTypeUserCallback ? "EXPORT" : (saved ? "SAVE_OK" : "SAVE_ERR"), savePath);')
