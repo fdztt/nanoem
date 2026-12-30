@@ -190,7 +190,7 @@ jobs:
                       android:exported="true"
                       android:theme="@style/NanoTheme"
                       android:screenOrientation="sensorLandscape"
-                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+                      android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density">
                       <meta-data
                           android:name="android.app.lib_name"
                           android:value="nanoem" />
