@@ -104,6 +104,15 @@ jobs:
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
 
+      - name: Diagnosa inisialisasi
+        run: |
+          echo "=== sapp/src/MainWindow.cc (baris 1-160) ==="
+          nl -ba sapp/src/MainWindow.cc | sed -n '1,160p'
+          echo "=== BaseApplicationService::setup ==="
+          grep -n -A 45 "BaseApplicationService::setup" emapp/src/BaseApplicationService.cc || true
+          echo "=== Pemakaian sapp.plugin.path ==="
+          grep -rn "sapp\.plugin\.path" sapp/ emapp/src/ || true
+
       - name: Patch kode untuk Android runtime
         run: |
           python3 - << 'PYEOF'
@@ -116,39 +125,6 @@ jobs:
               '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>'
           )
 
-          old_block = """    int executableDirPathSize;
-              wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);
-              MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);
-              executableDirPath.push_back(0);
-              FileUtils::canonicalizePathSeparator(executableDirPath);
-              String pluginDirPath(executableDirPath.data());
-              pluginDirPath.append("/plugins");"""
-
-          new_block = """    int executableDirPathSize = 0;
-          #if defined(__ANDROID__)
-              Dl_info dlInfo = {};
-              if (dladdr(reinterpret_cast<const void *>(&ApplicationState::initialize), &dlInfo) && dlInfo.dli_fname) {
-                  std::strncpy(executablePathBuffer, dlInfo.dli_fname, sizeof(executablePathBuffer) - 1);
-                  const char *lastSlash = std::strrchr(executablePathBuffer, '/');
-                  if (lastSlash) {
-                      executableDirPathSize = static_cast<int>(lastSlash - executablePathBuffer);
-                  }
-              }
-              MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);
-              executableDirPath.push_back(0);
-              FileUtils::canonicalizePathSeparator(executableDirPath);
-              String pluginDirPath(executableDirPath.data());
-          #else
-              wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);
-              if (executableDirPathSize < 0) executableDirPathSize = 0;
-              MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);
-              executableDirPath.push_back(0);
-              FileUtils::canonicalizePathSeparator(executableDirPath);
-              String pluginDirPath(executableDirPath.data());
-              pluginDirPath.append("/plugins");
-          #endif"""
-
-          # Karena Python multiline indentation, kita pakai anchor tanpa indentasi berlebih:
           old_exact = (
               "    int executableDirPathSize;\n"
               "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
