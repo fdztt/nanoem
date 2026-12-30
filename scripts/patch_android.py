@@ -977,7 +977,8 @@ new_get_utf8 = """#if defined(__ANDROID__)
 static void
 nanoem_utf16le_to_utf8(const char *value, nanoem_rsize_t length, String &result)
 {
-    result.clear();
+    MutableString mut;
+    mut.reserve(length + 1);
     const unsigned char *p = reinterpret_cast<const unsigned char *>(value);
     nanoem_rsize_t i = 0;
     while (i + 1 < length) {
@@ -992,21 +993,22 @@ nanoem_utf16le_to_utf8(const char *value, nanoem_rsize_t length, String &result)
             }
         }
         if (cp < 0x80) {
-            result.push_back(static_cast<char>(cp));
+            mut.push_back(static_cast<char>(cp));
         } else if (cp < 0x800) {
-            result.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-            result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            mut.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            mut.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         } else if (cp < 0x10000) {
-            result.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-            result.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            mut.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            mut.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            mut.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         } else {
-            result.push_back(static_cast<char>(0xF0 | (cp >> 18)));
-            result.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
-            result.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-            result.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            mut.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            mut.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            mut.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            mut.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
         }
     }
+    result = String(mut.data(), mut.size());
 }
 #endif
 
@@ -1016,7 +1018,7 @@ StringUtils::getUtf8String(const char *value, nanoem_rsize_t length, nanoem_code
 {
 #if defined(__ANDROID__)
     if (!value || length == 0) {
-        result.clear();
+        result = String();
         return;
     }
     if (codec == NANOEM_CODEC_TYPE_UTF16) {
@@ -1024,7 +1026,7 @@ StringUtils::getUtf8String(const char *value, nanoem_rsize_t length, nanoem_code
         return;
     }
     if (codec == NANOEM_CODEC_TYPE_UTF8) {
-        result.assign(value, length);
+        result = String(value, length);
         return;
     }
 #endif
