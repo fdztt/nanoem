@@ -426,4 +426,222 @@ extern "C" {
   float g_nanoemGearY = 0.16f;
   float g_nanoemSensitivity = 1.2f;
   float g_nanoemOpacity = 0.85f;
-  int g_n
+  int g_nanoemBtnVis[7] = {1, 1, 1, 1, 1, 0, 0};
+  int g_nanoemModShift = 0;
+  int g_nanoemModCtrl = 0;
+  void nanoem_save_layout_json(void) {
+      FILE *fp = std::fopen("/sdcard/NanoEM/input_layout.json", "w");
+      if (!fp) return;
+      std::fprintf(fp, "{\n  \"target\": \"NanoEM Android (ImGui Overlay)\",\n  \"multiTouchIsolation\": true,\n  \"inputMode\": \"%s\",\n  \"preset\": \"orbit\",\n  \"opacity\": %.2f,\n  \"cursorSensitivity\": %.2f,\n  \"buttonsVisible\": [%d,%d,%d,%d,%d,%d,%d]\n}\n",
+          g_nanoemTouchMode == 1 ? "cursor" : "touch", g_nanoemOpacity, g_nanoemSensitivity,
+          g_nanoemBtnVis[0],g_nanoemBtnVis[1],g_nanoemBtnVis[2],g_nanoemBtnVis[3],g_nanoemBtnVis[4],g_nanoemBtnVis[5],g_nanoemBtnVis[6]);
+      std::fclose(fp);
+  }
+  void nanoem_load_layout_json(void) {
+      FILE *fp = std::fopen("/sdcard/NanoEM/input_layout.json", "r");
+      if (!fp) return;
+      char buf[1024] = {0};
+      size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+      std::fclose(fp);
+      if (n == 0) return;
+      if (std::strstr(buf, "\"inputMode\": \"touch\"")) g_nanoemTouchMode = 0;
+      float sens = 0.0f, op = 0.0f;
+      if (const char *p = std::strstr(buf, "\"cursorSensitivity\":")) {
+          if (std::sscanf(p, "\"cursorSensitivity\": %f", &sens) == 1 && sens >= 0.2f && sens <= 5.0f) g_nanoemSensitivity = sens;
+      }
+      if (const char *p = std::strstr(buf, "\"opacity\":")) {
+          if (std::sscanf(p, "\"opacity\": %f", &op) == 1 && op >= 0.1f && op <= 1.0f) g_nanoemOpacity = op;
+      }
+      if (const char *p = std::strstr(buf, "\"buttonsVisible\":")) {
+          int v[7];
+          if (std::sscanf(p, "\"buttonsVisible\": [%d,%d,%d,%d,%d,%d,%d]", &v[0],&v[1],&v[2],&v[3],&v[4],&v[5],&v[6]) == 7) {
+              for (int i = 0; i < 7; i++) g_nanoemBtnVis[i] = v[i] ? 1 : 0;
+          }
+      }
+  }
+}
+"""
+pos = ui.index("\nnamespace ")
+ui = ui[:pos] + globals_ + ui[pos:]
+
+# 6. File browser /sdcard/NanoEM
+browser = r"""    if (g_nanoemDialogType >= 0) {
+        static std::string cwd("/sdcard/NanoEM");
+        const ImVec2 size = ImGui::GetIO().DisplaySize;
+        ImGui::SetNextWindowPos(ImVec2(size.x * 0.2f, size.y * 0.08f), ImGuiCond_Appearing);
+        ImGui::SetNextWindowSize(ImVec2(size.x * 0.6f, size.y * 0.7f), ImGuiCond_Appearing);
+        ImGui::SetNextWindowFocus();
+        bool open = true;
+        if (ImGui::Begin("Pilih file##android", &open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) {
+            ImGui::TextUnformatted(cwd.c_str());
+            const ImVec2 row(0, 44.0f);
+            if (cwd != "/sdcard" && ImGui::Selectable("[..] Naik", false, 0, row)) {
+                cwd.erase(cwd.find_last_of('/'));
+            }
+            std::vector<std::pair<bool, std::string> > entries;
+            if (DIR *dir = ::opendir(cwd.c_str())) {
+                const std::string allowed = std::string(";") + g_nanoemDialogExt + ";";
+                while (struct dirent *ent = ::readdir(dir)) {
+                    if (ent->d_name[0] == '.') continue;
+                    const bool isDir = ent->d_type == DT_DIR;
+                    bool match = isDir;
+                    if (const char *dot = std::strrchr(ent->d_name, '.')) {
+                        std::string ext = std::string(";") + (dot + 1) + ";";
+                        for (size_t i = 0; i < ext.size(); i++) ext[i] = static_cast<char>(::tolower(static_cast<unsigned char>(ext[i])));
+                        match = match || allowed.find(ext) != std::string::npos;
+                    }
+                    if (match) entries.push_back(std::make_pair(!isDir, std::string(ent->d_name)));
+                }
+                ::closedir(dir);
+            } else {
+                ImGui::TextUnformatted("Folder tidak bisa dibuka. Cek izin akses semua file.");
+            }
+            std::sort(entries.begin(), entries.end());
+            for (size_t i = 0; i < entries.size(); i++) {
+                const std::string label = (entries[i].first ? "" : "[folder] ") + entries[i].second;
+                if (ImGui::Selectable(label.c_str(), false, 0, row)) {
+                    if (entries[i].first) {
+                        pickedPath = cwd + "/" + entries[i].second;
+                        pickedType = g_nanoemDialogType;
+                        g_nanoemDialogType = -1;
+                    } else {
+                        cwd += "/" + entries[i].second;
+                    }
+                }
+            }
+        }
+        ImGui::End();
+        if (!open) g_nanoemDialogType = -1;
+    }
+"""
+loader = r"""
+        if (pickedType >= 0 && project) {
+            Error error;
+            const URI fileURI(URI::createFromFilePath(pickedPath.c_str()));
+            project->fileManager()->loadFromFileWithModalDialog(
+                fileURI, static_cast<IFileManager::DialogType>(pickedType), project, error);
+            error.notify(project->eventPublisher());
+        }"""
+ui = ui.replace("ImGui::NewFrame();", "ImGui::NewFrame();\n        std::string pickedPath;\n        int pickedType = -1;", 1)
+i = ui.index("ImGui::Render();", ui.index("pickedType = -1;"))
+ui = ui[:i] + "{\n" + browser + "}\n        " + ui[i:]
+end = "m_applicationPtr->endDefaultPass();"
+i = ui.index(end, i + len(browser)) + len(end)
+ui = ui[:i] + loader + ui[i:]
+includes = "#include <algorithm>\n#include <cctype>\n#include <cstdio>\n#include <cstring>\n#include <string>\n#include <vector>\n#include <dirent.h>\n"
+i = ui.index("#include ")
+ui = ui[:i] + includes + ui[i:]
+i = ui.index("\nnamespace ")
+ui = ui[:i] + "\nextern \"C\" { int g_nanoemDialogType = -1; char g_nanoemDialogExt[512]; }\n" + ui[i:]
+with open(path, "w") as f:
+    f.write(ui)
+
+# 7. Hook dialog file di BaseApplicationService.cc
+with open("emapp/src/BaseApplicationService.cc", "r") as f:
+    app = f.read()
+for name in ["publishQueryOpenSingleFileDialogEvent", "publishQueryOpenMultipleFilesDialogEvent"]:
+    head = "BaseApplicationService::EventPublisher::" + name + "("
+    brace = app.index("\n{\n", app.index(head)) + 3
+    hook = r"""#if defined(__ANDROID__)
+    {
+        size_t length = 0;
+        g_nanoemDialogExt[0] = 0;
+        for (StringList::const_iterator it = allowedExtensions.begin(); it != allowedExtensions.end(); ++it) {
+            const int n = snprintf(g_nanoemDialogExt + length, sizeof(g_nanoemDialogExt) - length, "%s;", it->c_str());
+            if (n < 0 || length + n >= sizeof(g_nanoemDialogExt)) break;
+            length += n;
+        }
+        g_nanoemDialogType = static_cast<int>(value);
+        return;
+    }
+#endif
+"""
+    app = app[:brace] + hook + app[brace:]
+i = app.index("\nnamespace ")
+app = app[:i] + "\n#include <cstdio>\nextern \"C\" { extern int g_nanoemDialogType; extern char g_nanoemDialogExt[512]; }\n" + app[i:]
+with open("emapp/src/BaseApplicationService.cc", "w") as f:
+    f.write(app)
+
+# 8. Fallback resolusi tekstur case-insensitive pada FileUtils (jika ada)
+fu_paths = glob.glob("emapp/src/**/FileUtils.cc", recursive=True) + glob.glob("sapp/**/FileUtils.cc", recursive=True)
+for fp in fu_paths[:1]:
+    with open(fp, "r") as f:
+        fu = f.read()
+    if "fopen(" in fu and "nanoem_resolve_ci" not in fu:
+        helper = r"""
+#if defined(__ANDROID__)
+static std::string nanoem_resolve_ci(const char *rawPath) {
+    if (!rawPath || !*rawPath) return std::string();
+    std::string p(rawPath);
+    for (char &c : p) if (c == '\\') c = '/';
+    if (::access(p.c_str(), R_OK) == 0) return p;
+    size_t slash = p.find_last_of('/');
+    if (slash == std::string::npos) return p;
+    std::string dirPath = p.substr(0, slash);
+    std::string base = p.substr(slash + 1);
+    std::string baseLow = base;
+    for (char &c : baseLow) c = (char)::tolower((unsigned char)c);
+    if (DIR *d = ::opendir(dirPath.c_str())) {
+        while (struct dirent *ent = ::readdir(d)) {
+            std::string eLow(ent->d_name);
+            for (char &c : eLow) c = (char)::tolower((unsigned char)c);
+            if (eLow == baseLow) {
+                ::closedir(d);
+                return dirPath + "/" + ent->d_name;
+            }
+        }
+        ::closedir(d);
+    }
+    return p;
+}
+#endif
+"""
+        fu = "#include <unistd.h>\n#include <dirent.h>\n#include <cctype>\n#include <string>\n" + helper + fu
+        with open(fp, "w") as f:
+            f.write(fu)
+
+# 9. Log diagnostik tekstur, material, dan shader ke logcat + /sdcard/NanoEM/nanoem_debug.log
+log_targets = (
+    glob.glob("emapp/src/**/*Texture*.cc", recursive=True)
+    + glob.glob("emapp/src/**/*Material*.cc", recursive=True)
+    + glob.glob("emapp/src/**/*Shader*.cc", recursive=True)
+    + glob.glob("emapp/src/**/*Image*.cc", recursive=True)
+)
+patched_logs = 0
+for lp in sorted(set(log_targets))[:8]:
+    with open(lp, "r") as f:
+        src = f.read()
+    if "nanoem_log_err" in src:
+        continue
+    header = r"""
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <cstdio>
+#include <cstdarg>
+static void nanoem_log_err(const char *tag, const char *fmt, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    __android_log_print(ANDROID_LOG_WARN, "NanoEM", "[%s] %s", tag, buf);
+    if (FILE *fp = std::fopen("/sdcard/NanoEM/nanoem_debug.log", "a")) {
+        std::fprintf(fp, "[%s] %s\n", tag, buf);
+        std::fclose(fp);
+    }
+}
+#endif
+"""
+    src = header + src
+    src = src.replace(
+        "sg_make_shader(",
+        '#if defined(__ANDROID__)\n    nanoem_log_err("SHADER", "sg_make_shader called");\n#endif\n    sg_make_shader('
+    )
+    src = src.replace(
+        "sg_make_image(",
+        '#if defined(__ANDROID__)\n    nanoem_log_err("IMAGE", "sg_make_image called");\n#endif\n    sg_make_image('
+    )
+    with open(lp, "w") as f:
+        f.write(src)
+    patched_logs += 1
+print(f"OK: semua patch selesai (log terpasang di {patched_logs} file)")
