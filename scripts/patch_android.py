@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import glob
 
-# 1. Patch sapp/main.cc: dladdr + /sdcard/NanoEM + Multi-Touch Isolated Virtual Mouse + Gear Menu
+# 1. Patch sapp/main.cc: dladdr + /sdcard/NanoEM + Multi-Touch Isolated Virtual Mouse + Direct Foreground CFG Hit-Test
 with open("sapp/main.cc", "r") as f:
     content = f.read()
 
@@ -121,6 +121,76 @@ static bool hitGear(float fx, float fy, float aspect) {
     return (dx * dx + dy * dy) <= (0.085f * 0.085f);
 }
 
+static bool handleCfgPanelTouch(float fx, float fy) {
+    // Koordinat panel CFG (harus sinkron dengan gambar di ForegroundDrawList)
+    const float px = 0.56f, py = 0.08f, pw = 0.31f, ph = 0.68f;
+    if (fx < px || fx > px + pw || fy < py || fy > py + ph) return false;
+
+    const float rx = (fx - px) / pw;
+    const float ry = (fy - py) / ph;
+
+    // Tombol Tutup [X] di kanan atas panel
+    if (rx >= 0.84f && ry <= 0.11f) {
+        g_nanoemGearOpen = 0;
+        nanoem_log_line("CFG", "Panel CFG ditutup (X)");
+        return true;
+    }
+    // Baris 1: Toggle Mode Kursor / Touch
+    if (ry >= 0.13f && ry <= 0.24f) {
+        g_nanoemTouchMode = g_nanoemTouchMode == 1 ? 0 : 1;
+        nanoem_log_line("CFG", g_nanoemTouchMode == 1 ? "Mode Kursor AKTIF" : "Mode Touch AKTIF");
+        return true;
+    }
+    // Baris 2: Sensitivitas (- / +)
+    if (ry >= 0.26f && ry <= 0.37f) {
+        if (rx >= 0.55f && rx < 0.77f) {
+            g_nanoemSensitivity = std::fmax(0.4f, g_nanoemSensitivity - 0.1f);
+        } else if (rx >= 0.77f) {
+            g_nanoemSensitivity = std::fmin(2.5f, g_nanoemSensitivity + 0.1f);
+        }
+        return true;
+    }
+    // Baris 3: Opasitas HUD (- / +)
+    if (ry >= 0.39f && ry <= 0.50f) {
+        if (rx >= 0.55f && rx < 0.77f) {
+            g_nanoemOpacity = std::fmax(0.25f, g_nanoemOpacity - 0.05f);
+        } else if (rx >= 0.77f) {
+            g_nanoemOpacity = std::fmin(1.0f, g_nanoemOpacity + 0.05f);
+        }
+        return true;
+    }
+    // Baris 4: Toggle LMB, RMB, MMB, UP
+    if (ry >= 0.53f && ry <= 0.65f) {
+        int col = (int)(rx * 4.0f);
+        if (col >= 0 && col < 4) g_nanoemBtnVis[col] = g_nanoemBtnVis[col] ? 0 : 1;
+        return true;
+    }
+    // Baris 5: Toggle DN, SHF, CTL
+    if (ry >= 0.67f && ry <= 0.79f) {
+        int col = (int)(rx * 3.0f);
+        if (col >= 0 && col < 3) {
+            int idx = 4 + col;
+            g_nanoemBtnVis[idx] = g_nanoemBtnVis[idx] ? 0 : 1;
+        }
+        return true;
+    }
+    // Baris 6: Simpan JSON & Reset Orbit
+    if (ry >= 0.82f && ry <= 0.96f) {
+        if (rx < 0.50f) {
+            nanoem_save_layout_json();
+        } else {
+            g_nanoemTouchMode = 1;
+            g_nanoemSensitivity = 1.2f;
+            g_nanoemOpacity = 0.85f;
+            int defVis[7] = {1,1,1,1,1,0,0};
+            for (int i = 0; i < 7; i++) g_nanoemBtnVis[i] = defVis[i];
+            nanoem_log_line("CFG", "Reset Orbit ke default");
+        }
+        return true;
+    }
+    return true;
+}
+
 static void releaseHeldMouse(sapp::MainWindow *window) {
     if (g_vm.heldMouse != SAPP_MOUSEBUTTON_INVALID) {
         const Vector2SI32 pos = (g_nanoemTouchMode == 1) ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
@@ -190,7 +260,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
                 g_vm.gearTravel = 0.0f;
                 continue;
             }
-            if (g_nanoemGearOpen && fx > 0.55f && fx < 0.88f && fy > 0.07f && fy < 0.72f) {
+            if (g_nanoemGearOpen && handleCfgPanelTouch(fx, fy)) {
                 continue;
             }
             int b = hitButton(fx, fy);
@@ -347,7 +417,7 @@ mw = mw.replace(old_mw, new_mw, 1)
 with open("sapp/src/MainWindow.cc", "w") as f:
     f.write(mw)
 
-# 5. ImGui Gear Menu + Orbit Layout buttons + Cursor + Save/Load JSON
+# 5. ImGui Gear Menu + Orbit Layout buttons + Cursor + Panel CFG langsung di ForegroundDrawList
 targets = [p for p in glob.glob("emapp/src/**/*.cc", recursive=True) if "ImGui::NewFrame();" in open(p).read() and "ImGui::Render();" in open(p).read()]
 assert targets, "File ImGui::Render() tidak ditemukan!"
 path = targets[0]
@@ -384,30 +454,61 @@ overlay = r"""{
     const ImVec2 gs = ImGui::CalcTextSize("CFG");
     list->AddText(ImVec2(gc.x - gs.x * 0.5f, gc.y - gs.y * 0.5f), IM_COL32(255, 230, 130, 255), "CFG");
     if (g_nanoemGearOpen) {
-        ImGui::SetNextWindowPos(ImVec2(size.x * 0.56f, size.y * 0.08f), ImGuiCond_Always);
-        ImGui::SetNextWindowSize(ImVec2(size.x * 0.31f, size.y * 0.62f), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.94f);
-        ImGui::SetNextWindowFocus();
-        if (ImGui::Begin("Winlator Input Layout", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
-            bool cur = (g_nanoemTouchMode == 1);
-            if (ImGui::Checkbox("Mode Kursor (Virtual)", &cur)) g_nanoemTouchMode = cur ? 1 : 0;
-            ImGui::SliderFloat("Sensitivitas", &g_nanoemSensitivity, 0.4f, 2.5f);
-            ImGui::SliderFloat("Opasitas HUD", &g_nanoemOpacity, 0.25f, 1.0f);
-            const char *names[7] = {"LMB", "RMB", "MMB", "Scroll Up", "Scroll Down", "Shift", "Ctrl"};
-            for (int i = 0; i < 7; i++) {
-                bool v = g_nanoemBtnVis[i] != 0;
-                if (ImGui::Checkbox(names[i], &v)) g_nanoemBtnVis[i] = v ? 1 : 0;
-            }
-            if (ImGui::Button("Simpan JSON")) nanoem_save_layout_json();
-            ImGui::SameLine();
-            if (ImGui::Button("Reset Orbit")) {
-                g_nanoemTouchMode = 1; g_nanoemSensitivity = 1.2f; g_nanoemOpacity = 0.85f;
-                int defVis[7] = {1,1,1,1,1,0,0};
-                for (int i = 0; i < 7; i++) g_nanoemBtnVis[i] = defVis[i];
-            }
-            ImGui::Text("Dir: %s", nanoem_dir());
+        const float px = size.x * 0.56f, py = size.y * 0.08f, pw = size.x * 0.31f, ph = size.y * 0.68f;
+        const ImVec2 wp0(px, py), wp1(px + pw, py + ph);
+        list->AddRectFilled(wp0, wp1, IM_COL32(20, 24, 34, 245), 10.0f);
+        list->AddRect(wp0, wp1, IM_COL32(255, 210, 70, 255), 10.0f, 0, 2.0f);
+
+        auto drawBtn = [&](float rx0, float ry0, float rx1, float ry1, const char *txt, ImU32 bg) {
+            const ImVec2 b0(px + pw * rx0, py + ph * ry0);
+            const ImVec2 b1(px + pw * rx1, py + ph * ry1);
+            list->AddRectFilled(b0, b1, bg, 6.0f);
+            list->AddRect(b0, b1, IM_COL32(210, 220, 235, 220), 6.0f, 0, 1.0f);
+            const ImVec2 ts = ImGui::CalcTextSize(txt);
+            list->AddText(ImVec2((b0.x + b1.x - ts.x) * 0.5f, (b0.y + b1.y - ts.y) * 0.5f), IM_COL32(255, 255, 255, 255), txt);
+        };
+
+        // Header & tombol tutup
+        list->AddText(ImVec2(px + pw * 0.05f, py + ph * 0.03f), IM_COL32(255, 230, 130, 255), "Winlator Input Layout");
+        drawBtn(0.84f, 0.02f, 0.96f, 0.11f, "X", IM_COL32(160, 50, 50, 255));
+
+        // Baris 1: Mode Kursor / Touch
+        drawBtn(0.04f, 0.13f, 0.96f, 0.24f,
+                g_nanoemTouchMode == 1 ? "Mode: KURSOR VIRTUAL (tap ganti)" : "Mode: TOUCH LANGSUNG (tap ganti)",
+                g_nanoemTouchMode == 1 ? IM_COL32(45, 110, 200, 255) : IM_COL32(60, 70, 90, 255));
+
+        // Baris 2: Sensitivitas
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Sensitivitas: %.2f", g_nanoemSensitivity);
+        list->AddText(ImVec2(px + pw * 0.05f, py + ph * 0.295f), IM_COL32(240, 240, 240, 255), buf);
+        drawBtn(0.56f, 0.26f, 0.75f, 0.37f, "-", IM_COL32(55, 65, 85, 255));
+        drawBtn(0.77f, 0.26f, 0.96f, 0.37f, "+", IM_COL32(55, 65, 85, 255));
+
+        // Baris 3: Opasitas HUD
+        std::snprintf(buf, sizeof(buf), "Opasitas HUD: %.0f%%", g_nanoemOpacity * 100.0f);
+        list->AddText(ImVec2(px + pw * 0.05f, py + ph * 0.425f), IM_COL32(240, 240, 240, 255), buf);
+        drawBtn(0.56f, 0.39f, 0.75f, 0.50f, "-", IM_COL32(55, 65, 85, 255));
+        drawBtn(0.77f, 0.39f, 0.96f, 0.50f, "+", IM_COL32(55, 65, 85, 255));
+
+        // Baris 4: Toggle LMB, RMB, MMB, UP
+        const char *r4[4] = {"LMB", "RMB", "MMB", "UP"};
+        for (int i = 0; i < 4; i++) {
+            const float x0 = 0.04f + i * 0.23f;
+            drawBtn(x0, 0.53f, x0 + 0.21f, 0.65f, r4[i],
+                    g_nanoemBtnVis[i] ? IM_COL32(45, 130, 75, 255) : IM_COL32(48, 52, 64, 255));
         }
-        ImGui::End();
+
+        // Baris 5: Toggle DN, SHF, CTL
+        const char *r5[3] = {"DN", "SHF", "CTL"};
+        for (int i = 0; i < 3; i++) {
+            const float x0 = 0.04f + i * 0.31f;
+            drawBtn(x0, 0.67f, x0 + 0.29f, 0.79f, r5[i],
+                    g_nanoemBtnVis[4 + i] ? IM_COL32(45, 130, 75, 255) : IM_COL32(48, 52, 64, 255));
+        }
+
+        // Baris 6: Simpan JSON & Reset Orbit
+        drawBtn(0.04f, 0.82f, 0.48f, 0.95f, "Simpan JSON", IM_COL32(45, 110, 200, 255));
+        drawBtn(0.52f, 0.82f, 0.96f, 0.95f, "Reset Orbit", IM_COL32(140, 85, 35, 255));
     }
     if (g_nanoemTouchMode == 1) {
         const ImVec2 c(size.x * g_nanoemCursorX, size.y * g_nanoemCursorY);
@@ -571,6 +672,7 @@ browser = r"""    if (g_nanoemDialogType >= 0) {
 """
 loader = r"""
         if (pickedType >= 0 && project) {
+            nanoem_log_line("MODEL", pickedPath.c_str());
             Error error;
             const URI fileURI(URI::createFromFilePath(pickedPath.c_str()));
             project->fileManager()->loadFromFileWithModalDialog(
@@ -617,7 +719,7 @@ app = app[:i] + "\n#include <cstdio>\nextern \"C\" { extern int g_nanoemDialogTy
 with open("emapp/src/BaseApplicationService.cc", "w") as f:
     f.write(app)
 
-# 8. Fallback resolusi tekstur case-insensitive pada FileUtils (jika ada)
+# 8. Fallback resolusi tekstur case-insensitive + backslash -> slash + log TEX_OK/TEX_MISS pada FileUtils.cc
 fu_paths = glob.glob("emapp/src/**/FileUtils.cc", recursive=True) + glob.glob("sapp/**/FileUtils.cc", recursive=True)
 for fp in fu_paths[:1]:
     with open(fp, "r") as f:
@@ -625,13 +727,18 @@ for fp in fu_paths[:1]:
     if "fopen(" in fu and "nanoem_resolve_ci" not in fu:
         helper = r"""
 #if defined(__ANDROID__)
+#include <cstdio>
+extern "C" void nanoem_log_line(const char *tag, const char *msg);
 static std::string nanoem_resolve_ci(const char *rawPath) {
     if (!rawPath || !*rawPath) return std::string();
     std::string p(rawPath);
     for (char &c : p) if (c == '\\') c = '/';
     if (::access(p.c_str(), R_OK) == 0) return p;
     size_t slash = p.find_last_of('/');
-    if (slash == std::string::npos) return p;
+    if (slash == std::string::npos) {
+        nanoem_log_line("TEX_MISS", p.c_str());
+        return p;
+    }
     std::string dirPath = p.substr(0, slash);
     std::string base = p.substr(slash + 1);
     std::string baseLow = base;
@@ -647,11 +754,24 @@ static std::string nanoem_resolve_ci(const char *rawPath) {
         }
         ::closedir(d);
     }
+    nanoem_log_line("TEX_MISS", p.c_str());
     return p;
+}
+static FILE* nanoem_fopen_ci(const char *path, const char *mode) {
+    std::string resolved = nanoem_resolve_ci(path);
+    FILE *fp = std::fopen(resolved.c_str(), mode);
+    if (fp) {
+        nanoem_log_line("TEX_OK", resolved.c_str());
+    } else {
+        nanoem_log_line("TEX_MISS", resolved.c_str());
+    }
+    return fp;
 }
 #endif
 """
         fu = "#include <unistd.h>\n#include <dirent.h>\n#include <cctype>\n#include <string>\n" + helper + fu
+        fu = fu.replace("std::fopen(", "nanoem_fopen_ci(").replace("fopen(", "nanoem_fopen_ci(")
+        fu = fu.replace("FILE *fp = nanoem_fopen_ci(resolved.c_str(), mode);", "FILE *fp = std::fopen(resolved.c_str(), mode);")
         with open(fp, "w") as f:
             f.write(fu)
 
