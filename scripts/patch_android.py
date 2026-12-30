@@ -7,7 +7,7 @@ with open("sapp/main.cc", "r") as f:
 
 content = content.replace(
     '#include "whereami.h"',
-    '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n  void nanoem_log_line(const char *tag, const char *msg);\n}'
+    '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <csignal>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n  void nanoem_log_line(const char *tag, const char *msg);\n}'
 )
 
 old_exact = (
@@ -37,7 +37,7 @@ new_exact = (
     "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
     "    String pluginDirPath(executableDirPath.data());\n"
     "    mkdir(\"/sdcard/NanoEM\", 0775);\n"
-    "    nanoem_log_line(\"BOOT\", \"NanoEM Android started\");\n"
+    "    static auto crashHandler = [](int sig) {\n        const char *name = (sig == SIGSEGV) ? \"SIGSEGV\" : (sig == SIGABRT) ? \"SIGABRT\" : \"SIGNAL\";\n        nanoem_log_line(\"CRASH\", name);\n        std::_Exit(128 + sig);\n    };\n    std::signal(SIGSEGV, crashHandler);\n    std::signal(SIGABRT, crashHandler);\n    nanoem_log_line(\"BOOT\", \"NanoEM Android started\");\n"
     "    nanoem_load_layout_json();\n"
     "#else\n"
     "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
@@ -372,10 +372,8 @@ old_svc = (
     '                if (func("glDispatchCompute")) {'
 )
 new_svc = (
-    '            if (void *handle = bx::dlopen("libEGL.so")) {\n'
-    '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
-    '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "eglGetProcAddress"));\n'
-    '                if (func && func("glDispatchCompute")) {'
+    '            // Force CPU skin deformer on Android GLES3 (disable compute shader skinning)\n'
+    '            if (false) {'
 )
 assert old_svc in svc
 svc = svc.replace(old_svc, new_svc, 1)
@@ -676,8 +674,13 @@ loader = r"""
             nanoem_log_line("MODEL", pickedPath.c_str());
             Error error;
             const URI fileURI(URI::createFromFilePath(pickedPath.c_str()));
-            project->fileManager()->loadFromFileWithModalDialog(
+            const bool loadedOk = project->fileManager()->loadFromFileWithModalDialog(
                 fileURI, static_cast<IFileManager::DialogType>(pickedType), project, error);
+            if (loadedOk) {
+                nanoem_log_line("LOAD_OK", pickedPath.c_str());
+            } else {
+                nanoem_log_line("LOAD_ERR", pickedPath.c_str());
+            }
             error.notify(project->eventPublisher());
         }"""
 ui = ui.replace("ImGui::NewFrame();", "ImGui::NewFrame();\n        std::string pickedPath;\n        int pickedType = -1;", 1)
