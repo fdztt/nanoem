@@ -154,12 +154,8 @@ jobs:
 
       - name: Diagnosa simbol dan dependensi
         run: |
-          echo "=== Cek entry point di libnanoem.so ==="
-          nm -D build-android/sapp/libnanoem.so | grep -E "ANativeActivity|sapp_main|main" || echo "TIDAK DITEMUKAN"
-          echo "=== Cek NEEDED libraries ==="
-          ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -d build-android/sapp/libnanoem.so | grep NEEDED || true
-          echo "=== Cek define SOKOL di sapp/sapp.c ==="
-          grep -n "SOKOL_" sapp/sapp.c || true
+          echo "=== Cek pemakaian dlopen / plugins / whereami ==="
+          grep -rnE "dlopen|sokol_gles3|plugins/|wai_get" sapp/ emapp/src/ emapp/bundle/ || true
 
       - name: Paketkan menjadi APK (arm64-v8a)
         run: |
