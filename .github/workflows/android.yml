@@ -151,3 +151,103 @@ jobs:
 
       - name: Uji Compile
         run: cmake --build build-android -j$(nproc) -- -k 0
+
+      - name: Paketkan menjadi APK (arm64-v8a)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT/build-tools/"* | sort -V | tail -n 1)
+          ANDROID_JAR=$(ls "$SDK_ROOT/platforms/"*/android.jar | sort -V | tail -n 1)
+
+          echo "SDK_ROOT=$SDK_ROOT"
+          echo "BUILD_TOOLS=$BUILD_TOOLS"
+          echo "ANDROID_JAR=$ANDROID_JAR"
+
+          mkdir -p apk-build/lib/arm64-v8a
+
+          # Salin library utama dan plugin .so
+          cp build-android/sapp/libnanoem.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/bundle/sokol/sokol_gles3.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/bundle/sokol/sokol_noop.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/plugins/ssb/plugin_ssb.so apk-build/lib/arm64-v8a/
+
+          echo "=== Daftar library dalam APK ==="
+          ls -lh apk-build/lib/arm64-v8a/
+
+          # Buat AndroidManifest.xml untuk NativeActivity
+          cat > apk-build/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.nanoem.app"
+              android:versionCode="1"
+              android:versionName="0.1.0">
+
+              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+              <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+
+              <application
+                  android:label="NanoEM"
+                  android:hasCode="false"
+                  android:extractNativeLibs="true"
+                  android:debuggable="true">
+
+                  <activity
+                      android:name="android.app.NativeActivity"
+                      android:label="NanoEM"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+                      <meta-data
+                          android:name="android.app.lib_name"
+                          android:value="nanoem" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          # Link manifest menjadi APK dasar
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest apk-build/AndroidManifest.xml \
+            -o apk-build/nanoem-unsigned.apk
+
+          # Masukkan folder lib/arm64-v8a/*.so ke dalam APK
+          (cd apk-build && zip -r nanoem-unsigned.apk lib/)
+
+          # Align APK
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            apk-build/nanoem-unsigned.apk \
+            apk-build/nanoem-aligned.apk
+
+          # Buat debug keystore dan tandatangani APK
+          keytool -genkeypair -v \
+            -keystore apk-build/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks apk-build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out apk-build/nanoem-arm64-debug.apk \
+            apk-build/nanoem-aligned.apk
+
+          echo "=== Verifikasi APK ==="
+          "$BUILD_TOOLS/apksigner" verify apk-build/nanoem-arm64-debug.apk
+          ls -lh apk-build/nanoem-arm64-debug.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanoem-arm64-debug
+          path: apk-build/nanoem-arm64-debug.apk
