@@ -104,23 +104,18 @@ jobs:
           cmake --build build-deps/bullet3 -j$(nproc)
           cmake --install build-deps/bullet3
 
-      - name: Diagnosa event dan manifest
-        run: |
-          echo "=== sapp/main.cc (baris 115-260) ==="
-          nl -ba sapp/main.cc | sed -n '115,260p'
-          echo "=== FileManager / open file dialog di sapp/ ==="
-          grep -rnE "openFile|FileDialog|IFileManager|TOUCH" sapp/ || true
-
-      - name: Patch kode untuk Android runtime
+      - name: Patch kode untuk Android runtime & input
         run: |
           python3 - << 'PYEOF'
-          # 1. Patch sapp/main.cc: pakai dladdr untuk mencari folder libnanoem.so (lokasi plugin di APK)
+          import os, sys, math
+
+          # 1. Patch sapp/main.cc: dladdr untuk plugin + folder /sdcard/NanoEM + Touch & Virtual Mouse
           with open("sapp/main.cc", "r") as f:
               content = f.read()
 
           content = content.replace(
               '#include "whereami.h"',
-              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>'
+              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>'
           )
 
           old_exact = (
@@ -149,6 +144,7 @@ jobs:
               "    executableDirPath.push_back(0);\n"
               "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
               "    String pluginDirPath(executableDirPath.data());\n"
+              "    mkdir(\"/sdcard/NanoEM\", 0775);\n"
               "#else\n"
               "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
               "    if (executableDirPathSize < 0) executableDirPathSize = 0;\n"
@@ -162,14 +158,142 @@ jobs:
 
           assert old_exact in content, "Target patch di sapp/main.cc tidak ditemukan!"
           content = content.replace(old_exact, new_exact, 1)
+
+          # Tambahkan state Touch + Virtual Mouse (mode: 0=TOUCH, 1=LEFT, 2=RIGHT, 3=MIDDLE, 4=SCROLL)
+          touch_helper = """
+namespace {
+enum VirtualMouseMode {
+    VM_TOUCH = 0,
+    VM_LEFT = 1,
+    VM_RIGHT = 2,
+    VM_MIDDLE = 3,
+    VM_SCROLL = 4
+};
+struct AndroidTouchState {
+    int mode = VM_TOUCH;
+    bool active = false;
+    bool twoFingerActive = false;
+    float lastX = 0.0f;
+    float lastY = 0.0f;
+    float lastPinchDist = 0.0f;
+    float lastMidY = 0.0f;
+    sapp_mousebutton activeButton = SAPP_MOUSEBUTTON_INVALID;
+};
+static AndroidTouchState g_touchState;
+
+static inline Vector2SI32 touchPointToLogical(float x, float y) {
+    return Vector2SI32(Vector2(x, y) * inverseDevicePixelRatio());
+}
+
+static sapp_mousebutton modeToMouseButton(int mode) {
+    switch (mode) {
+    case VM_RIGHT:  return SAPP_MOUSEBUTTON_RIGHT;
+    case VM_MIDDLE: return SAPP_MOUSEBUTTON_MIDDLE;
+    case VM_LEFT:
+    case VM_TOUCH:
+    default:        return SAPP_MOUSEBUTTON_LEFT;
+    }
+}
+} // namespace
+"""
+          content = content.replace("sapp_desc\nsokol_main(", touch_helper + "\nsapp_desc\nsokol_main(", 1)
+
+          old_switch_default = """        default:
+            break;"""
+          new_switch_default = """        case SAPP_EVENTTYPE_TOUCHES_BEGAN: {
+            if (event->num_touches >= 3) {
+                g_touchState.mode = (g_touchState.mode + 1) % 5;
+                break;
+            }
+            const sapp_touchpoint &t0 = event->touches[0];
+            g_touchState.lastX = t0.pos_x;
+            g_touchState.lastY = t0.pos_y;
+            g_touchState.active = true;
+            if (event->num_touches >= 2) {
+                const sapp_touchpoint &t1 = event->touches[1];
+                float dx = t1.pos_x - t0.pos_x;
+                float dy = t1.pos_y - t0.pos_y;
+                g_touchState.lastPinchDist = std::sqrt(dx * dx + dy * dy);
+                g_touchState.lastMidY = 0.5f * (t0.pos_y + t1.pos_y);
+                g_touchState.twoFingerActive = true;
+                if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
+                    window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
+                    g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
+                }
+            } else {
+                g_touchState.twoFingerActive = false;
+                if (g_touchState.mode != VM_SCROLL) {
+                    sapp_mousebutton btn = modeToMouseButton(g_touchState.mode);
+                    g_touchState.activeButton = btn;
+                    window->handleMouseDown(touchPointToLogical(t0.pos_x, t0.pos_y), btn, event->modifiers);
+                }
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_TOUCHES_MOVED: {
+            if (event->num_touches >= 2) {
+                const sapp_touchpoint &t0 = event->touches[0];
+                const sapp_touchpoint &t1 = event->touches[1];
+                float dx = t1.pos_x - t0.pos_x;
+                float dy = t1.pos_y - t0.pos_y;
+                float dist = std::sqrt(dx * dx + dy * dy);
+                float midY = 0.5f * (t0.pos_y + t1.pos_y);
+                if (g_touchState.twoFingerActive) {
+                    float zoomDelta = (dist - g_touchState.lastPinchDist) * 0.05f;
+                    if (std::fabs(zoomDelta) > 0.01f) {
+                        window->handleMouseScroll(zoomDelta, event->modifiers);
+                    }
+                    float panDy = midY - g_touchState.lastMidY;
+                    if (std::fabs(panDy) > 0.5f) {
+                        window->handleMouseDown(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
+                        window->handleMouseMove(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY + panDy), event->modifiers);
+                    }
+                }
+                g_touchState.lastPinchDist = dist;
+                g_touchState.lastMidY = midY;
+                g_touchState.twoFingerActive = true;
+            } else if (event->num_touches == 1 && g_touchState.active) {
+                const sapp_touchpoint &t0 = event->touches[0];
+                if (g_touchState.mode == VM_SCROLL) {
+                    float dy = (t0.pos_y - g_touchState.lastY) * 0.1f;
+                    if (std::fabs(dy) > 0.01f) {
+                        window->handleMouseScroll(dy, event->modifiers);
+                    }
+                } else {
+                    window->handleMouseMove(touchPointToLogical(t0.pos_x, t0.pos_y), event->modifiers);
+                }
+                g_touchState.lastX = t0.pos_x;
+                g_touchState.lastY = t0.pos_y;
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_TOUCHES_ENDED:
+        case SAPP_EVENTTYPE_TOUCHES_CANCELLED: {
+            const sapp_touchpoint &t0 = event->touches[0];
+            if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
+                window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
+                g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
+            }
+            if (g_touchState.twoFingerActive) {
+                window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
+                g_touchState.twoFingerActive = false;
+            }
+            g_touchState.active = false;
+            break;
+        }
+        default:
+            break;"""
+          assert old_switch_default in content, "Target default switch di sapp/main.cc tidak ditemukan!"
+          content = content.replace(old_switch_default, new_switch_default, 1)
+
+          content = content.replace("desc.high_dpi = true;", "desc.high_dpi = true;\n    desc.fullscreen = true;")
           with open("sapp/main.cc", "w") as f:
               f.write(content)
-          print("OK: sapp/main.cc berhasil di-patch")
+          print("OK: sapp/main.cc berhasil di-patch (Touch + Virtual Mouse + Fullscreen)")
 
-          # 2. Patch sapp/src/ApplicationService.cc: gunakan libEGL.so & eglGetProcAddress + null check
+          # 2. Patch sapp/src/ApplicationService.cc
           with open("sapp/src/ApplicationService.cc", "r") as f:
               svc = f.read()
-
           old_svc = (
               '            if (void *handle = bx::dlopen("libGL.so")) {\n'
               '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
@@ -191,7 +315,7 @@ jobs:
               f.write(svc)
           print("OK: sapp/src/ApplicationService.cc berhasil di-patch")
 
-          # 3. Patch emapp/bundle/sokol/gl3w.c: libGL.so -> libGLESv3.so
+          # 3. Patch emapp/bundle/sokol/gl3w.c
           with open("emapp/bundle/sokol/gl3w.c", "r") as f:
               gl3w = f.read()
           gl3w = gl3w.replace('dlopen("libGL.so"', 'dlopen("libGLESv3.so"')
@@ -199,10 +323,9 @@ jobs:
               f.write(gl3w)
           print("OK: emapp/bundle/sokol/gl3w.c berhasil di-patch")
 
-          # 4. Patch sapp/src/MainWindow.cc: gunakan sokol_gles3.so pada Android
+          # 4. Patch sapp/src/MainWindow.cc
           with open("sapp/src/MainWindow.cc", "r") as f:
               mw = f.read()
-
           old_mw = (
               '#elif defined(__APPLE__)\n'
               '    sokolPath.append("/sokol_metal_macos." BX_DL_EXT);\n'
@@ -294,64 +417,4 @@ jobs:
               android:versionName="0.1.0">
 
               <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
-              <uses-feature android:glEsVersion="0x00030000" android:required="true" />
-              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-
-              <application
-                  android:label="NanoEM"
-                  android:hasCode="false"
-                  android:extractNativeLibs="true"
-                  android:debuggable="true">
-
-                  <activity
-                      android:name="android.app.NativeActivity"
-                      android:label="NanoEM"
-                      android:exported="true"
-                      android:screenOrientation="sensorLandscape"
-                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
-                      <meta-data
-                          android:name="android.app.lib_name"
-                          android:value="nanoem" />
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>
-          </manifest>
-          EOF
-
-          "$BUILD_TOOLS/aapt2" link \
-            -I "$ANDROID_JAR" \
-            --manifest apk-build/AndroidManifest.xml \
-            -o apk-build/nanoem-unsigned.apk
-
-          (cd apk-build && zip -r nanoem-unsigned.apk lib/)
-
-          "$BUILD_TOOLS/zipalign" -f -p 4 \
-            apk-build/nanoem-unsigned.apk \
-            apk-build/nanoem-aligned.apk
-
-          keytool -genkeypair -v \
-            -keystore apk-build/debug.keystore \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-
-          "$BUILD_TOOLS/apksigner" sign \
-            --ks apk-build/debug.keystore \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --out apk-build/nanoem-arm64-debug.apk \
-            apk-build/nanoem-aligned.apk
-
-      - name: Upload APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: nanoem-arm64-debug
-          path: apk-build/nanoem-arm64-debug.apk
+              <uses-feature android:glEsVersion="0x00030000" android:required="tr
