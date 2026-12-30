@@ -7,7 +7,7 @@ with open("sapp/main.cc", "r") as f:
 
 content = content.replace(
     '#include "whereami.h"',
-    '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n}'
+    '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>\nextern "C" {\n  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;\n  extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;\n  extern int g_nanoemBtnVis[7];\n  extern int g_nanoemModShift, g_nanoemModCtrl;\n  void nanoem_save_layout_json(void);\n  void nanoem_load_layout_json(void);\n  void nanoem_log_line(const char *tag, const char *msg);\n}'
 )
 
 old_exact = (
@@ -37,6 +37,7 @@ new_exact = (
     "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
     "    String pluginDirPath(executableDirPath.data());\n"
     "    mkdir(\"/sdcard/NanoEM\", 0775);\n"
+    "    nanoem_log_line(\"BOOT\", \"NanoEM Android started\");\n"
     "    nanoem_load_layout_json();\n"
     "#else\n"
     "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
@@ -117,7 +118,7 @@ static int hitButton(float fx, float fy) {
 static bool hitGear(float fx, float fy, float aspect) {
     const float gx = g_nanoemGearX, gy = g_nanoemGearY;
     const float dx = (fx - gx) * aspect, dy = (fy - gy);
-    return (dx * dx + dy * dy) <= (0.075f * 0.075f);
+    return (dx * dx + dy * dy) <= (0.085f * 0.085f);
 }
 
 static void releaseHeldMouse(sapp::MainWindow *window) {
@@ -238,8 +239,9 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
         } else if (event->type == SAPP_EVENTTYPE_TOUCHES_ENDED || event->type == SAPP_EVENTTYPE_TOUCHES_CANCELLED) {
             if (g_vm.gearDragging && tp.identifier == g_vm.gearId) {
                 g_vm.gearDragging = false;
-                if (g_vm.gearTravel < 36.0f && event->type == SAPP_EVENTTYPE_TOUCHES_ENDED) {
+                if (g_vm.gearTravel < 42.0f && event->type == SAPP_EVENTTYPE_TOUCHES_ENDED) {
                     g_nanoemGearOpen = 1 - g_nanoemGearOpen;
+                    nanoem_log_line("CFG", g_nanoemGearOpen ? "Panel CFG dibuka" : "Panel CFG ditutup");
                 }
                 continue;
             }
@@ -382,6 +384,11 @@ overlay = r"""{
     const ImVec2 gs = ImGui::CalcTextSize("CFG");
     list->AddText(ImVec2(gc.x - gs.x * 0.5f, gc.y - gs.y * 0.5f), IM_COL32(255, 230, 130, 255), "CFG");
     if (g_nanoemGearOpen) {
+        const ImVec2 wp0(size.x * 0.67f, size.y * 0.08f);
+        const ImVec2 wp1(size.x * 0.97f, size.y * 0.68f);
+        list->AddRectFilled(wp0, wp1, IM_COL32(18, 22, 30, 240), 10.0f);
+        list->AddRect(wp0, wp1, IM_COL32(255, 210, 70, 255), 10.0f, 0, 2.0f);
+        list->AddText(ImVec2(wp0.x + 14.0f, wp0.y + 12.0f), IM_COL32(255, 230, 130, 255), "Winlator Input Layout");
         ImGui::SetNextWindowPos(ImVec2(size.x * 0.67f, size.y * 0.08f), ImGuiCond_Always);
         ImGui::SetNextWindowSize(ImVec2(size.x * 0.30f, size.y * 0.60f), ImGuiCond_Always);
         ImGui::SetNextWindowFocus();
@@ -420,6 +427,8 @@ ui = ui.replace("ImGui::Render();", overlay + "ImGui::Render();", 1)
 globals_ = r"""
 #include <sys/stat.h>
 #include <unistd.h>
+#include <cstdarg>
+#include <android/log.h>
 extern "C" {
   int g_nanoemTouchMode = 1;
   int g_nanoemDragButton = 0;
@@ -448,22 +457,47 @@ extern "C" {
       }
       return dir;
   }
+  static void nanoem_write_log_file(const char *path, const char *tag, const char *msg) {
+      if (FILE *fp = std::fopen(path, "a")) {
+          std::fprintf(fp, "[%s] %s\n", tag, msg);
+          std::fflush(fp);
+          std::fclose(fp);
+      }
+  }
+  void nanoem_log_line(const char *tag, const char *msg) {
+      __android_log_print(ANDROID_LOG_WARN, "NanoEM", "[%s] %s", tag, msg);
+      mkdir("/sdcard/NanoEM", 0775);
+      nanoem_write_log_file("/sdcard/NanoEM/nanoem_debug.log", tag, msg);
+      char localPath[512];
+      std::snprintf(localPath, sizeof(localPath), "%s/nanoem_debug.log", nanoem_dir());
+      if (std::strcmp(localPath, "/sdcard/NanoEM/nanoem_debug.log") != 0) {
+          nanoem_write_log_file(localPath, tag, msg);
+      }
+  }
   void nanoem_save_layout_json(void) {
       char path[512];
       std::snprintf(path, sizeof(path), "%s/input_layout.json", nanoem_dir());
       FILE *fp = std::fopen(path, "w");
-      if (!fp) return;
+      if (!fp) {
+          nanoem_log_line("SAVE", "Gagal membuka input_layout.json");
+          return;
+      }
       std::fprintf(fp, "{\n  \"target\": \"NanoEM Android (ImGui Overlay)\",\n  \"multiTouchIsolation\": true,\n  \"inputMode\": \"%s\",\n  \"preset\": \"orbit\",\n  \"opacity\": %.2f,\n  \"cursorSensitivity\": %.2f,\n  \"buttonsVisible\": [%d,%d,%d,%d,%d,%d,%d]\n}\n",
           g_nanoemTouchMode == 1 ? "cursor" : "touch", g_nanoemOpacity, g_nanoemSensitivity,
           g_nanoemBtnVis[0],g_nanoemBtnVis[1],g_nanoemBtnVis[2],g_nanoemBtnVis[3],g_nanoemBtnVis[4],g_nanoemBtnVis[5],g_nanoemBtnVis[6]);
+      std::fflush(fp);
       std::fclose(fp);
+      nanoem_log_line("SAVE", path);
   }
   void nanoem_load_layout_json(void) {
       char path[512];
       std::snprintf(path, sizeof(path), "%s/input_layout.json", nanoem_dir());
       FILE *fp = std::fopen(path, "r");
       if (!fp) fp = std::fopen("/sdcard/NanoEM/input_layout.json", "r");
-      if (!fp) return;
+      if (!fp) {
+          nanoem_log_line("LOAD", "Tidak ada input_layout.json");
+          return;
+      }
       char buf[1024] = {0};
       size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
       std::fclose(fp);
@@ -482,6 +516,7 @@ extern "C" {
               for (int i = 0; i < 7; i++) g_nanoemBtnVis[i] = v[i] ? 1 : 0;
           }
       }
+      nanoem_log_line("LOAD", path);
   }
 }
 """
@@ -624,7 +659,7 @@ static std::string nanoem_resolve_ci(const char *rawPath) {
         with open(fp, "w") as f:
             f.write(fu)
 
-# 9. Log diagnostik tekstur, material, dan shader ke logcat + nanoem_dir()/nanoem_debug.log
+# 9. Log diagnostik tekstur, material, dan shader ke logcat + nanoem_debug.log (dengan flush & fallback)
 log_targets = (
     glob.glob("emapp/src/**/*Texture*.cc", recursive=True)
     + glob.glob("emapp/src/**/*Material*.cc", recursive=True)
@@ -639,23 +674,15 @@ for lp in sorted(set(log_targets))[:8]:
         continue
     header = r"""
 #if defined(__ANDROID__)
-#include <android/log.h>
-#include <cstdio>
 #include <cstdarg>
-extern "C" const char* nanoem_dir(void);
+extern "C" void nanoem_log_line(const char *tag, const char *msg);
 static void nanoem_log_err(const char *tag, const char *fmt, ...) {
     char buf[512];
     va_list args;
     va_start(args, fmt);
     std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    __android_log_print(ANDROID_LOG_WARN, "NanoEM", "[%s] %s", tag, buf);
-    char logPath[512];
-    std::snprintf(logPath, sizeof(logPath), "%s/nanoem_debug.log", nanoem_dir());
-    if (FILE *fp = std::fopen(logPath, "a")) {
-        std::fprintf(fp, "[%s] %s\n", tag, buf);
-        std::fclose(fp);
-    }
+    nanoem_log_line(tag, buf);
 }
 #endif
 """
