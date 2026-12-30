@@ -161,128 +161,128 @@ jobs:
 
           # Tambahkan state Touch + Virtual Mouse (mode: 0=TOUCH, 1=LEFT, 2=RIGHT, 3=MIDDLE, 4=SCROLL)
           touch_helper = """
-namespace {
-enum VirtualMouseMode {
-    VM_TOUCH = 0,
-    VM_LEFT = 1,
-    VM_RIGHT = 2,
-    VM_MIDDLE = 3,
-    VM_SCROLL = 4
-};
-struct AndroidTouchState {
-    int mode = VM_TOUCH;
-    bool active = false;
-    bool twoFingerActive = false;
-    float lastX = 0.0f;
-    float lastY = 0.0f;
-    float lastPinchDist = 0.0f;
-    float lastMidY = 0.0f;
-    sapp_mousebutton activeButton = SAPP_MOUSEBUTTON_INVALID;
-};
-static AndroidTouchState g_touchState;
+          namespace {
+          enum VirtualMouseMode {
+              VM_TOUCH = 0,
+              VM_LEFT = 1,
+              VM_RIGHT = 2,
+              VM_MIDDLE = 3,
+              VM_SCROLL = 4
+          };
+          struct AndroidTouchState {
+              int mode = VM_TOUCH;
+              bool active = false;
+              bool twoFingerActive = false;
+              float lastX = 0.0f;
+              float lastY = 0.0f;
+              float lastPinchDist = 0.0f;
+              float lastMidY = 0.0f;
+              sapp_mousebutton activeButton = SAPP_MOUSEBUTTON_INVALID;
+          };
+          static AndroidTouchState g_touchState;
 
-static inline Vector2SI32 touchPointToLogical(float x, float y) {
-    return Vector2SI32(Vector2(x, y) * inverseDevicePixelRatio());
-}
+          static inline Vector2SI32 touchPointToLogical(float x, float y) {
+              return Vector2SI32(Vector2(x, y) * inverseDevicePixelRatio());
+          }
 
-static sapp_mousebutton modeToMouseButton(int mode) {
-    switch (mode) {
-    case VM_RIGHT:  return SAPP_MOUSEBUTTON_RIGHT;
-    case VM_MIDDLE: return SAPP_MOUSEBUTTON_MIDDLE;
-    case VM_LEFT:
-    case VM_TOUCH:
-    default:        return SAPP_MOUSEBUTTON_LEFT;
-    }
-}
-} // namespace
-"""
+          static sapp_mousebutton modeToMouseButton(int mode) {
+              switch (mode) {
+              case VM_RIGHT:  return SAPP_MOUSEBUTTON_RIGHT;
+              case VM_MIDDLE: return SAPP_MOUSEBUTTON_MIDDLE;
+              case VM_LEFT:
+              case VM_TOUCH:
+              default:        return SAPP_MOUSEBUTTON_LEFT;
+              }
+          }
+          } // namespace
+          """
           content = content.replace("sapp_desc\nsokol_main(", touch_helper + "\nsapp_desc\nsokol_main(", 1)
 
           old_switch_default = """        default:
-            break;"""
+                      break;"""
           new_switch_default = """        case SAPP_EVENTTYPE_TOUCHES_BEGAN: {
-            if (event->num_touches >= 3) {
-                g_touchState.mode = (g_touchState.mode + 1) % 5;
-                break;
-            }
-            const sapp_touchpoint &t0 = event->touches[0];
-            g_touchState.lastX = t0.pos_x;
-            g_touchState.lastY = t0.pos_y;
-            g_touchState.active = true;
-            if (event->num_touches >= 2) {
-                const sapp_touchpoint &t1 = event->touches[1];
-                float dx = t1.pos_x - t0.pos_x;
-                float dy = t1.pos_y - t0.pos_y;
-                g_touchState.lastPinchDist = std::sqrt(dx * dx + dy * dy);
-                g_touchState.lastMidY = 0.5f * (t0.pos_y + t1.pos_y);
-                g_touchState.twoFingerActive = true;
-                if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
-                    window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
-                    g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
-                }
-            } else {
-                g_touchState.twoFingerActive = false;
-                if (g_touchState.mode != VM_SCROLL) {
-                    sapp_mousebutton btn = modeToMouseButton(g_touchState.mode);
-                    g_touchState.activeButton = btn;
-                    window->handleMouseDown(touchPointToLogical(t0.pos_x, t0.pos_y), btn, event->modifiers);
-                }
-            }
-            break;
-        }
-        case SAPP_EVENTTYPE_TOUCHES_MOVED: {
-            if (event->num_touches >= 2) {
-                const sapp_touchpoint &t0 = event->touches[0];
-                const sapp_touchpoint &t1 = event->touches[1];
-                float dx = t1.pos_x - t0.pos_x;
-                float dy = t1.pos_y - t0.pos_y;
-                float dist = std::sqrt(dx * dx + dy * dy);
-                float midY = 0.5f * (t0.pos_y + t1.pos_y);
-                if (g_touchState.twoFingerActive) {
-                    float zoomDelta = (dist - g_touchState.lastPinchDist) * 0.05f;
-                    if (std::fabs(zoomDelta) > 0.01f) {
-                        window->handleMouseScroll(zoomDelta, event->modifiers);
-                    }
-                    float panDy = midY - g_touchState.lastMidY;
-                    if (std::fabs(panDy) > 0.5f) {
-                        window->handleMouseDown(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
-                        window->handleMouseMove(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY + panDy), event->modifiers);
-                    }
-                }
-                g_touchState.lastPinchDist = dist;
-                g_touchState.lastMidY = midY;
-                g_touchState.twoFingerActive = true;
-            } else if (event->num_touches == 1 && g_touchState.active) {
-                const sapp_touchpoint &t0 = event->touches[0];
-                if (g_touchState.mode == VM_SCROLL) {
-                    float dy = (t0.pos_y - g_touchState.lastY) * 0.1f;
-                    if (std::fabs(dy) > 0.01f) {
-                        window->handleMouseScroll(dy, event->modifiers);
-                    }
-                } else {
-                    window->handleMouseMove(touchPointToLogical(t0.pos_x, t0.pos_y), event->modifiers);
-                }
-                g_touchState.lastX = t0.pos_x;
-                g_touchState.lastY = t0.pos_y;
-            }
-            break;
-        }
-        case SAPP_EVENTTYPE_TOUCHES_ENDED:
-        case SAPP_EVENTTYPE_TOUCHES_CANCELLED: {
-            const sapp_touchpoint &t0 = event->touches[0];
-            if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
-                window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
-                g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
-            }
-            if (g_touchState.twoFingerActive) {
-                window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
-                g_touchState.twoFingerActive = false;
-            }
-            g_touchState.active = false;
-            break;
-        }
-        default:
-            break;"""
+                      if (event->num_touches >= 3) {
+                          g_touchState.mode = (g_touchState.mode + 1) % 5;
+                          break;
+                      }
+                      const sapp_touchpoint &t0 = event->touches[0];
+                      g_touchState.lastX = t0.pos_x;
+                      g_touchState.lastY = t0.pos_y;
+                      g_touchState.active = true;
+                      if (event->num_touches >= 2) {
+                          const sapp_touchpoint &t1 = event->touches[1];
+                          float dx = t1.pos_x - t0.pos_x;
+                          float dy = t1.pos_y - t0.pos_y;
+                          g_touchState.lastPinchDist = std::sqrt(dx * dx + dy * dy);
+                          g_touchState.lastMidY = 0.5f * (t0.pos_y + t1.pos_y);
+                          g_touchState.twoFingerActive = true;
+                          if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
+                              window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
+                              g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
+                          }
+                      } else {
+                          g_touchState.twoFingerActive = false;
+                          if (g_touchState.mode != VM_SCROLL) {
+                              sapp_mousebutton btn = modeToMouseButton(g_touchState.mode);
+                              g_touchState.activeButton = btn;
+                              window->handleMouseDown(touchPointToLogical(t0.pos_x, t0.pos_y), btn, event->modifiers);
+                          }
+                      }
+                      break;
+                  }
+                  case SAPP_EVENTTYPE_TOUCHES_MOVED: {
+                      if (event->num_touches >= 2) {
+                          const sapp_touchpoint &t0 = event->touches[0];
+                          const sapp_touchpoint &t1 = event->touches[1];
+                          float dx = t1.pos_x - t0.pos_x;
+                          float dy = t1.pos_y - t0.pos_y;
+                          float dist = std::sqrt(dx * dx + dy * dy);
+                          float midY = 0.5f * (t0.pos_y + t1.pos_y);
+                          if (g_touchState.twoFingerActive) {
+                              float zoomDelta = (dist - g_touchState.lastPinchDist) * 0.05f;
+                              if (std::fabs(zoomDelta) > 0.01f) {
+                                  window->handleMouseScroll(zoomDelta, event->modifiers);
+                              }
+                              float panDy = midY - g_touchState.lastMidY;
+                              if (std::fabs(panDy) > 0.5f) {
+                                  window->handleMouseDown(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
+                                  window->handleMouseMove(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY + panDy), event->modifiers);
+                              }
+                          }
+                          g_touchState.lastPinchDist = dist;
+                          g_touchState.lastMidY = midY;
+                          g_touchState.twoFingerActive = true;
+                      } else if (event->num_touches == 1 && g_touchState.active) {
+                          const sapp_touchpoint &t0 = event->touches[0];
+                          if (g_touchState.mode == VM_SCROLL) {
+                              float dy = (t0.pos_y - g_touchState.lastY) * 0.1f;
+                              if (std::fabs(dy) > 0.01f) {
+                                  window->handleMouseScroll(dy, event->modifiers);
+                              }
+                          } else {
+                              window->handleMouseMove(touchPointToLogical(t0.pos_x, t0.pos_y), event->modifiers);
+                          }
+                          g_touchState.lastX = t0.pos_x;
+                          g_touchState.lastY = t0.pos_y;
+                      }
+                      break;
+                  }
+                  case SAPP_EVENTTYPE_TOUCHES_ENDED:
+                  case SAPP_EVENTTYPE_TOUCHES_CANCELLED: {
+                      const sapp_touchpoint &t0 = event->touches[0];
+                      if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
+                          window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
+                          g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
+                      }
+                      if (g_touchState.twoFingerActive) {
+                          window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
+                          g_touchState.twoFingerActive = false;
+                      }
+                      g_touchState.active = false;
+                      break;
+                  }
+                  default:
+                      break;"""
           assert old_switch_default in content, "Target default switch di sapp/main.cc tidak ditemukan!"
           content = content.replace(old_switch_default, new_switch_default, 1)
 
