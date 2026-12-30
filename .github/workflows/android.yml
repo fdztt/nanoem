@@ -115,7 +115,7 @@ jobs:
 
           content = content.replace(
               '#include "whereami.h"',
-              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>'
+              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>\nextern "C" int g_nanoemTouchMode;'
           )
 
           old_exact = (
@@ -180,6 +180,7 @@ jobs:
               sapp_mousebutton activeButton = SAPP_MOUSEBUTTON_INVALID;
           };
           static AndroidTouchState g_touchState;
+          static bool g_modeButtonHeld = false;
 
           static inline Vector2SI32 touchPointToLogical(float x, float y) {
               return Vector2SI32(Vector2(x, y) * inverseDevicePixelRatio());
@@ -196,13 +197,26 @@ jobs:
           }
           } // namespace
           """
+          assert "sapp_desc\nsokol_main(" in content, "Posisi sokol_main tidak ditemukan!"
           content = content.replace("sapp_desc\nsokol_main(", touch_helper + "\nsapp_desc\nsokol_main(", 1)
 
           old_switch_default = """        default:
                       break;"""
           new_switch_default = """        case SAPP_EVENTTYPE_TOUCHES_BEGAN: {
+                      if (event->num_touches == 1) {
+                          const float fx = event->touches[0].pos_x / event->framebuffer_width;
+                          const float fy = event->touches[0].pos_y / event->framebuffer_height;
+                          g_modeButtonHeld = fx < 0.09f && fy > 0.45f && fy < 0.55f;
+                          if (g_modeButtonHeld) {
+                              g_nanoemTouchMode = (g_nanoemTouchMode + 1) % 5;
+                              g_touchState.mode = g_nanoemTouchMode;
+                              g_touchState.active = false;
+                              break;
+                          }
+                      }
                       if (event->num_touches >= 3) {
                           g_touchState.mode = (g_touchState.mode + 1) % 5;
+                          g_nanoemTouchMode = g_touchState.mode;
                           break;
                       }
                       const sapp_touchpoint &t0 = event->touches[0];
@@ -231,6 +245,7 @@ jobs:
                       break;
                   }
                   case SAPP_EVENTTYPE_TOUCHES_MOVED: {
+                      if (g_modeButtonHeld) break;
                       if (event->num_touches >= 2) {
                           const sapp_touchpoint &t0 = event->touches[0];
                           const sapp_touchpoint &t1 = event->touches[1];
@@ -269,6 +284,10 @@ jobs:
                   }
                   case SAPP_EVENTTYPE_TOUCHES_ENDED:
                   case SAPP_EVENTTYPE_TOUCHES_CANCELLED: {
+                      if (g_modeButtonHeld) {
+                          g_modeButtonHeld = false;
+                          break;
+                      }
                       const sapp_touchpoint &t0 = event->touches[0];
                       if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
                           window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
@@ -352,6 +371,30 @@ jobs:
           with open("sapp/src/MainWindow.cc", "w") as f:
               f.write(mw)
           print("OK: sapp/src/MainWindow.cc berhasil di-patch")
+          # 5. Gambar tombol mode touch di layar
+          import glob
+          targets = [p for p in glob.glob("emapp/src/**/*.cc", recursive=True) if "ImGui::NewFrame" in open(p).read() and "ImGui::Render();" in open(p).read()]
+          assert targets, "File ImGui::Render() tidak ditemukan!"
+          path = targets[0]
+          with open(path, "r") as f:
+              ui = f.read()
+          button = """{
+              static const char *const kNames[] = { "TOUCH", "KIRI", "KANAN", "TENGAH", "SCROLL" };
+              const ImVec2 size = ImGui::GetIO().DisplaySize;
+              const ImVec2 p0(0.0f, size.y * 0.45f), p1(size.x * 0.09f, size.y * 0.55f);
+              ImDrawList *list = ImGui::GetForegroundDrawList();
+              list->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 180), 6.0f);
+              list->AddRect(p0, p1, IM_COL32(255, 255, 255, 220), 6.0f);
+              list->AddText(ImVec2(p0.x + 4.0f, (p0.y + p1.y - ImGui::GetFontSize()) * 0.5f), IM_COL32(255, 255, 255, 255), kNames[g_nanoemTouchMode]);
+          }
+          """
+          ui = ui.replace("ImGui::Render();", button + "ImGui::Render();", 1)
+          # definisi setelah include terakhir di bagian atas
+          pos = ui.index("\nnamespace ")
+          ui = ui[:pos] + "\nextern \"C\" { int g_nanoemTouchMode = 0; }\n" + ui[pos:]
+          with open(path, "w") as f:
+              f.write(ui)
+          print("OK: tombol mode ditambahkan di", path)
           PYEOF
 
       - name: Konfigurasi CMake untuk Android (arm64-v8a)
