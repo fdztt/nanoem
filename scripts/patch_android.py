@@ -2047,3 +2047,80 @@ _replace_once("emapp/src/Project.cc",
     "            }\n"
     "#endif\n")
 print("OK: rasio video dan timing physics ekspor diperbaiki")
+
+
+# 16. UI Scale: tab baru di Application Preference, berlaku setelah aplikasi dibuka ulang
+def _sub(path, old, new, count=1):
+    with open(path, "r") as f:
+        src = f.read()
+    assert src.count(old) == count, "Target UI Scale tidak cocok di " + path + ": " + old
+    with open(path, "w") as f:
+        f.write(src.replace(old, new))
+
+def _prepend(path, text):
+    with open(path, "r") as f:
+        src = f.read()
+    with open(path, "w") as f:
+        f.write(text + src)
+
+decl = 'extern "C" float nanoem_ui_scale(void);\n'
+_sub("sapp/main.cc", "1.0f / glm::max(sapp_dpi_scale(), 1.0f)", "1.0f / glm::max(sapp_dpi_scale() * nanoem_ui_scale(), 1.0f)")
+_prepend("sapp/main.cc", decl)
+mwp = "sapp/src/MainWindow.cc"
+_sub(mwp, "Vector2(sapp_width(), sapp_height()) / Vector2(sapp_dpi_scale())",
+     "Vector2(sapp_width(), sapp_height()) / Vector2(sapp_dpi_scale() * nanoem_ui_scale())")
+_sub(mwp, "colorFormat, sapp_dpi_scale(), sokolPath", "colorFormat, sapp_dpi_scale() * nanoem_ui_scale(), sokolPath")
+_prepend(mwp, decl)
+
+pref = "emapp/src/internal/imgui/PreferenceDialog.cc"
+tab = r"""        if (ImGui::BeginTabItem("UI Scale")) {
+            static float selected = nanoem_read_ui_scale();
+            const float values[] = { 1.0f, 1.15f, 1.3f, 1.5f };
+            const char *const labels[] = { "100%", "115%", "130%", "150%" };
+            ImGui::TextUnformatted("Ukuran tampilan editor");
+            for (int i = 0; i < 4; i++) {
+                if (ImGui::RadioButton(labels[i], selected > values[i] - 0.01f && selected < values[i] + 0.01f)) {
+                    selected = values[i];
+                    if (FILE *fp = std::fopen("/sdcard/NanoEM/ui_scale.txt", "w")) {
+                        std::fprintf(fp, "%.2f\n", selected);
+                        std::fclose(fp);
+                    }
+                }
+            }
+            ImGui::TextWrapped("Tutup lalu buka lagi aplikasi untuk menerapkan.");
+            ImGui::EndTabItem();
+        }
+"""
+_sub(pref, "        ImGui::EndTabBar();", tab + "        ImGui::EndTabBar();")
+_prepend(pref, r"""#include <cstdio>
+static float nanoem_read_ui_scale()
+{
+    float value = 1.0f;
+    if (FILE *fp = std::fopen("/sdcard/NanoEM/ui_scale.txt", "r")) {
+        if (std::fscanf(fp, "%f", &value) != 1 || !(value >= 1.0f && value <= 1.5f)) value = 1.0f;
+        std::fclose(fp);
+    }
+    return value;
+}
+extern "C" float nanoem_ui_scale(void)
+{
+    static const float applied = nanoem_read_ui_scale();
+    return applied;
+}
+""")
+print("OK: tab UI Scale terpasang")
+
+
+# 17. Viewport gepeng: ukuran gambar hanya dicocokkan ke lebar area viewport. Kalau area lebih lebar
+#     daripada rasio gambar, tingginya melebihi area lalu dipangkas -> gambar tertekan vertikal.
+#     Sekarang gambar dibuat muat di lebar DAN tinggi, rasio tetap.
+_sub("emapp/src/Project.cc",
+    "    return viewportImageSizeF * viewportLayoutBaseRatio;\n",
+    "#if defined(__ANDROID__)\n"
+    "    (void) viewportLayoutBaseRatio;\n"
+    "    return viewportImageSizeF * glm::min(viewportLayoutSize.x / viewportImageSizeF.x,\n"
+    "                                    viewportLayoutSize.y / viewportImageSizeF.y);\n"
+    "#else\n"
+    "    return viewportImageSizeF * viewportLayoutBaseRatio;\n"
+    "#endif\n")
+print("OK: rasio viewport editor diperbaiki")
