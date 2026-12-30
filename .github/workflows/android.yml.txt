@@ -1,0 +1,483 @@
+name: Build NanoEM Android
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository dan submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Ninja dan yaml-cpp (host)
+        run: sudo apt-get update && sudo apt-get install -y ninja-build libyaml-cpp-dev
+
+      - name: Setup Android NDK
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r26d
+
+      - name: Build host tools (bin2c dan yaml2pb)
+        id: host-tools
+        run: |
+          mkdir -p build-deps/bin build-deps/obj
+
+          # 1. Build bin2c
+          gcc -O2 -Idependencies \
+            ./emapp/resources/helpers/bin2c.c \
+            ./dependencies/lz4/lib/lz4.c \
+            ./dependencies/lz4/lib/lz4hc.c \
+            -lm \
+            -o "$PWD/build-deps/bin/bin2c"
+          echo "bin2c-path=$PWD/build-deps/bin/bin2c" >> $GITHUB_OUTPUT
+
+          # 2. Compile dependency C untuk yaml2pb
+          gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
+            ./dependencies/protobuf-c/protobuf-c/protobuf-c.c \
+            -o build-deps/obj/protobuf-c.o
+          gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
+            ./emapp/src/protoc/common.pb-c.c \
+            -o build-deps/obj/common.pb-c.o
+          gcc -O2 -Idependencies -Idependencies/protobuf-c -Iemapp/src -c \
+            ./emapp/src/protoc/translation.pb-c.c \
+            -o build-deps/obj/translation.pb-c.o
+          gcc -O2 -Idependencies -c \
+            ./dependencies/lz4/lib/lz4.c \
+            -o build-deps/obj/lz4.o
+
+          # 3. Link yaml2pb
+          g++ -O2 -std=c++17 \
+            -Idependencies \
+            -Idependencies/protobuf-c \
+            -Iemapp/src \
+            ./emapp/resources/helpers/yaml2pb.cc \
+            build-deps/obj/protobuf-c.o \
+            build-deps/obj/common.pb-c.o \
+            build-deps/obj/translation.pb-c.o \
+            build-deps/obj/lz4.o \
+            -lyaml-cpp \
+            -o "$PWD/build-deps/bin/yaml2pb"
+          echo "yaml2pb-path=$PWD/build-deps/bin/yaml2pb" >> $GITHUB_OUTPUT
+
+      - name: Build minizip untuk Android (arm64-v8a)
+        run: |
+          cmake -S dependencies/minizip -B build-deps/minizip -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DMZ_COMPAT=ON \
+            -DMZ_ZLIB=ON \
+            -DMZ_BZIP2=OFF \
+            -DMZ_LZMA=OFF \
+            -DMZ_ZSTD=OFF \
+            -DMZ_OPENSSL=OFF \
+            -DMZ_PKCRYPT=OFF \
+            -DMZ_WZAES=OFF \
+            -DMZ_SIGNING=OFF \
+            -DCMAKE_INSTALL_PREFIX=$PWD/build-deps/install
+          cmake --build build-deps/minizip -j$(nproc)
+          cmake --install build-deps/minizip
+
+      - name: Build Bullet3 untuk Android (arm64-v8a)
+        run: |
+          sed -i 's/static const T[[:space:]]*zerodummy;/static const T zerodummy = T();/' dependencies/bullet3/src/BulletSoftBody/btSoftBodyInternals.h
+          cmake -S dependencies/bullet3 -B build-deps/bullet3 -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-Wno-c++11-narrowing" \
+            -DBUILD_DEMOS=OFF \
+            -DBUILD_EXTRAS=OFF \
+            -DINSTALL_LIBS=ON \
+            -DUSE_GRAPHICAL_BENCHMARK=OFF \
+            -DGLUT_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
+            -DCMAKE_INSTALL_PREFIX=$PWD/build-deps/install
+          cmake --build build-deps/bullet3 -j$(nproc)
+          cmake --install build-deps/bullet3
+
+      - name: Patch kode untuk Android runtime & input
+        run: |
+          python3 - << 'PYEOF'
+          import os, sys, math
+
+          # 1. Patch sapp/main.cc: dladdr untuk plugin + folder /sdcard/NanoEM + Touch & Virtual Mouse
+          with open("sapp/main.cc", "r") as f:
+              content = f.read()
+
+          content = content.replace(
+              '#include "whereami.h"',
+              '#include "whereami.h"\n#include <dlfcn.h>\n#include <cstring>\n#include <cmath>\n#include <sys/stat.h>'
+          )
+
+          old_exact = (
+              "    int executableDirPathSize;\n"
+              "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
+              "    MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);\n"
+              "    executableDirPath.push_back(0);\n"
+              "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
+              "    String pluginDirPath(executableDirPath.data());\n"
+              "    pluginDirPath.append(\"/plugins\");"
+          )
+
+          new_exact = (
+              "    int executableDirPathSize = 0;\n"
+              "#if defined(__ANDROID__)\n"
+              "    Dl_info dlInfo = {};\n"
+              "    static int s_dladdrAnchor = 0;\n"
+              "    if (dladdr(&s_dladdrAnchor, &dlInfo) && dlInfo.dli_fname) {\n"
+              "        std::strncpy(executablePathBuffer, dlInfo.dli_fname, sizeof(executablePathBuffer) - 1);\n"
+              "        const char *lastSlash = std::strrchr(executablePathBuffer, '/');\n"
+              "        if (lastSlash) {\n"
+              "            executableDirPathSize = static_cast<int>(lastSlash - executablePathBuffer);\n"
+              "        }\n"
+              "    }\n"
+              "    MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);\n"
+              "    executableDirPath.push_back(0);\n"
+              "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
+              "    String pluginDirPath(executableDirPath.data());\n"
+              "    mkdir(\"/sdcard/NanoEM\", 0775);\n"
+              "#else\n"
+              "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
+              "    if (executableDirPathSize < 0) executableDirPathSize = 0;\n"
+              "    MutableString executableDirPath(executablePathBuffer, executablePathBuffer + executableDirPathSize);\n"
+              "    executableDirPath.push_back(0);\n"
+              "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
+              "    String pluginDirPath(executableDirPath.data());\n"
+              "    pluginDirPath.append(\"/plugins\");\n"
+              "#endif"
+          )
+
+          assert old_exact in content, "Target patch di sapp/main.cc tidak ditemukan!"
+          content = content.replace(old_exact, new_exact, 1)
+
+          # Tambahkan state Touch + Virtual Mouse (mode: 0=TOUCH, 1=LEFT, 2=RIGHT, 3=MIDDLE, 4=SCROLL)
+          touch_helper = """
+namespace {
+enum VirtualMouseMode {
+    VM_TOUCH = 0,
+    VM_LEFT = 1,
+    VM_RIGHT = 2,
+    VM_MIDDLE = 3,
+    VM_SCROLL = 4
+};
+struct AndroidTouchState {
+    int mode = VM_TOUCH;
+    bool active = false;
+    bool twoFingerActive = false;
+    float lastX = 0.0f;
+    float lastY = 0.0f;
+    float lastPinchDist = 0.0f;
+    float lastMidY = 0.0f;
+    sapp_mousebutton activeButton = SAPP_MOUSEBUTTON_INVALID;
+};
+static AndroidTouchState g_touchState;
+
+static inline Vector2SI32 touchPointToLogical(float x, float y) {
+    return Vector2SI32(Vector2(x, y) * inverseDevicePixelRatio());
+}
+
+static sapp_mousebutton modeToMouseButton(int mode) {
+    switch (mode) {
+    case VM_RIGHT:  return SAPP_MOUSEBUTTON_RIGHT;
+    case VM_MIDDLE: return SAPP_MOUSEBUTTON_MIDDLE;
+    case VM_LEFT:
+    case VM_TOUCH:
+    default:        return SAPP_MOUSEBUTTON_LEFT;
+    }
+}
+} // namespace
+"""
+          content = content.replace("sapp_desc\nsokol_main(", touch_helper + "\nsapp_desc\nsokol_main(", 1)
+
+          old_switch_default = """        default:
+            break;"""
+          new_switch_default = """        case SAPP_EVENTTYPE_TOUCHES_BEGAN: {
+            if (event->num_touches >= 3) {
+                g_touchState.mode = (g_touchState.mode + 1) % 5;
+                break;
+            }
+            const sapp_touchpoint &t0 = event->touches[0];
+            g_touchState.lastX = t0.pos_x;
+            g_touchState.lastY = t0.pos_y;
+            g_touchState.active = true;
+            if (event->num_touches >= 2) {
+                const sapp_touchpoint &t1 = event->touches[1];
+                float dx = t1.pos_x - t0.pos_x;
+                float dy = t1.pos_y - t0.pos_y;
+                g_touchState.lastPinchDist = std::sqrt(dx * dx + dy * dy);
+                g_touchState.lastMidY = 0.5f * (t0.pos_y + t1.pos_y);
+                g_touchState.twoFingerActive = true;
+                if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
+                    window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
+                    g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
+                }
+            } else {
+                g_touchState.twoFingerActive = false;
+                if (g_touchState.mode != VM_SCROLL) {
+                    sapp_mousebutton btn = modeToMouseButton(g_touchState.mode);
+                    g_touchState.activeButton = btn;
+                    window->handleMouseDown(touchPointToLogical(t0.pos_x, t0.pos_y), btn, event->modifiers);
+                }
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_TOUCHES_MOVED: {
+            if (event->num_touches >= 2) {
+                const sapp_touchpoint &t0 = event->touches[0];
+                const sapp_touchpoint &t1 = event->touches[1];
+                float dx = t1.pos_x - t0.pos_x;
+                float dy = t1.pos_y - t0.pos_y;
+                float dist = std::sqrt(dx * dx + dy * dy);
+                float midY = 0.5f * (t0.pos_y + t1.pos_y);
+                if (g_touchState.twoFingerActive) {
+                    float zoomDelta = (dist - g_touchState.lastPinchDist) * 0.05f;
+                    if (std::fabs(zoomDelta) > 0.01f) {
+                        window->handleMouseScroll(zoomDelta, event->modifiers);
+                    }
+                    float panDy = midY - g_touchState.lastMidY;
+                    if (std::fabs(panDy) > 0.5f) {
+                        window->handleMouseDown(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
+                        window->handleMouseMove(touchPointToLogical(0.5f * (t0.pos_x + t1.pos_x), midY + panDy), event->modifiers);
+                    }
+                }
+                g_touchState.lastPinchDist = dist;
+                g_touchState.lastMidY = midY;
+                g_touchState.twoFingerActive = true;
+            } else if (event->num_touches == 1 && g_touchState.active) {
+                const sapp_touchpoint &t0 = event->touches[0];
+                if (g_touchState.mode == VM_SCROLL) {
+                    float dy = (t0.pos_y - g_touchState.lastY) * 0.1f;
+                    if (std::fabs(dy) > 0.01f) {
+                        window->handleMouseScroll(dy, event->modifiers);
+                    }
+                } else {
+                    window->handleMouseMove(touchPointToLogical(t0.pos_x, t0.pos_y), event->modifiers);
+                }
+                g_touchState.lastX = t0.pos_x;
+                g_touchState.lastY = t0.pos_y;
+            }
+            break;
+        }
+        case SAPP_EVENTTYPE_TOUCHES_ENDED:
+        case SAPP_EVENTTYPE_TOUCHES_CANCELLED: {
+            const sapp_touchpoint &t0 = event->touches[0];
+            if (g_touchState.activeButton != SAPP_MOUSEBUTTON_INVALID) {
+                window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), g_touchState.activeButton, event->modifiers);
+                g_touchState.activeButton = SAPP_MOUSEBUTTON_INVALID;
+            }
+            if (g_touchState.twoFingerActive) {
+                window->handleMouseUp(touchPointToLogical(t0.pos_x, t0.pos_y), SAPP_MOUSEBUTTON_MIDDLE, event->modifiers);
+                g_touchState.twoFingerActive = false;
+            }
+            g_touchState.active = false;
+            break;
+        }
+        default:
+            break;"""
+          assert old_switch_default in content, "Target default switch di sapp/main.cc tidak ditemukan!"
+          content = content.replace(old_switch_default, new_switch_default, 1)
+
+          content = content.replace("desc.high_dpi = true;", "desc.high_dpi = true;\n    desc.fullscreen = true;")
+          with open("sapp/main.cc", "w") as f:
+              f.write(content)
+          print("OK: sapp/main.cc berhasil di-patch (Touch + Virtual Mouse + Fullscreen)")
+
+          # 2. Patch sapp/src/ApplicationService.cc
+          with open("sapp/src/ApplicationService.cc", "r") as f:
+              svc = f.read()
+          old_svc = (
+              '            if (void *handle = bx::dlopen("libGL.so")) {\n'
+              '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
+              '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "glXGetProcAddress"));\n'
+              '                if (!func) {\n'
+              '                    func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "glXGetProcAddressARB"));\n'
+              '                }\n'
+              '                if (func("glDispatchCompute")) {'
+          )
+          new_svc = (
+              '            if (void *handle = bx::dlopen("libEGL.so")) {\n'
+              '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
+              '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "eglGetProcAddress"));\n'
+              '                if (func && func("glDispatchCompute")) {'
+          )
+          assert old_svc in svc, "Target patch di ApplicationService.cc tidak ditemukan!"
+          svc = svc.replace(old_svc, new_svc, 1)
+          with open("sapp/src/ApplicationService.cc", "w") as f:
+              f.write(svc)
+          print("OK: sapp/src/ApplicationService.cc berhasil di-patch")
+
+          # 3. Patch emapp/bundle/sokol/gl3w.c
+          with open("emapp/bundle/sokol/gl3w.c", "r") as f:
+              gl3w = f.read()
+          gl3w = gl3w.replace('dlopen("libGL.so"', 'dlopen("libGLESv3.so"')
+          with open("emapp/bundle/sokol/gl3w.c", "w") as f:
+              f.write(gl3w)
+          print("OK: emapp/bundle/sokol/gl3w.c berhasil di-patch")
+
+          # 4. Patch sapp/src/MainWindow.cc
+          with open("sapp/src/MainWindow.cc", "r") as f:
+              mw = f.read()
+          old_mw = (
+              '#elif defined(__APPLE__)\n'
+              '    sokolPath.append("/sokol_metal_macos." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_BGRA8;\n'
+              '#else\n'
+              '    sokolPath.append("/sokol_glcore33." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
+              '#endif'
+          )
+          new_mw = (
+              '#elif defined(__APPLE__)\n'
+              '    sokolPath.append("/sokol_metal_macos." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_BGRA8;\n'
+              '#elif defined(__ANDROID__)\n'
+              '    sokolPath.append("/sokol_gles3." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
+              '#else\n'
+              '    sokolPath.append("/sokol_glcore33." BX_DL_EXT);\n'
+              '    const sg_pixel_format colorFormat = SG_PIXELFORMAT_RGBA8;\n'
+              '#endif'
+          )
+          assert old_mw in mw, "Target patch di MainWindow.cc tidak ditemukan!"
+          mw = mw.replace(old_mw, new_mw, 1)
+          with open("sapp/src/MainWindow.cc", "w") as f:
+              f.write(mw)
+          print("OK: sapp/src/MainWindow.cc berhasil di-patch")
+          PYEOF
+
+      - name: Konfigurasi CMake untuk Android (arm64-v8a)
+        run: |
+          echo "=== Sebelum patch ==="
+          grep -n "add_executable" sapp/CMakeLists.txt || true
+          sed -i -E 's/add_executable[[:space:]]*\([[:space:]]*([^[:space:])]+)/add_library(\1 SHARED/' sapp/CMakeLists.txt
+          echo "=== Sesudah patch ==="
+          grep -n "add_library" sapp/CMakeLists.txt || true
+
+          MINIZIP_LIB=$(find $PWD/build-deps/install -name "libminizip*.a" | head -n 1)
+          BULLET_SOFT_BODY=$(find $PWD/build-deps/install -name "libBulletSoftBody*.a" | head -n 1)
+          BULLET_DYNAMICS=$(find $PWD/build-deps/install -name "libBulletDynamics*.a" | head -n 1)
+          BULLET_COLLISION=$(find $PWD/build-deps/install -name "libBulletCollision*.a" | head -n 1)
+          BULLET_LINEAR_MATH=$(find $PWD/build-deps/install -name "libLinearMath*.a" | head -n 1)
+
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+            -DCMAKE_TOOLCHAIN_FILE=${{ steps.setup-ndk.outputs.ndk-path }}/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-DGLM_FORCE_CXX14 -DGLM_HAS_CXX11_STL=1" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-laaudio" \
+            -DNANOEM_ENABLE_TBB=OFF \
+            -DNANOEM_ENABLE_NANOMSG=OFF \
+            -DBULLET_INCLUDE_DIR=$PWD/dependencies/bullet3/src \
+            -DBULLET_SOFT_BODY_LIBRARY_DEBUG="$BULLET_SOFT_BODY" \
+            -DBULLET_SOFT_BODY_LIBRARY_RELEASE="$BULLET_SOFT_BODY" \
+            -DBULLET_DYNAMICS_LIBRARY_DEBUG="$BULLET_DYNAMICS" \
+            -DBULLET_DYNAMICS_LIBRARY_RELEASE="$BULLET_DYNAMICS" \
+            -DBULLET_COLLISION_LIBRARY_DEBUG="$BULLET_COLLISION" \
+            -DBULLET_COLLISION_LIBRARY_RELEASE="$BULLET_COLLISION" \
+            -DBULLET_LINEAR_MATH_LIBRARY_DEBUG="$BULLET_LINEAR_MATH" \
+            -DBULLET_LINEAR_MATH_LIBRARY_RELEASE="$BULLET_LINEAR_MATH" \
+            -DMINIZIP_INCLUDE_DIR=$PWD/dependencies/minizip \
+            -DMINIZIP_LIBRARY_DEBUG="$MINIZIP_LIB" \
+            -DMINIZIP_LIBRARY_RELEASE="$MINIZIP_LIB" \
+            -DNANOEM_TOOLCHAIN_BIN2C_LOCATION="${{ steps.host-tools.outputs.bin2c-path }}" \
+            -DNANOEM_TOOLCHAIN_YAML2PB_LOCATION="${{ steps.host-tools.outputs.yaml2pb-path }}"
+
+      - name: Uji Compile
+        run: cmake --build build-android -j$(nproc) -- -k 0
+
+      - name: Paketkan menjadi APK (arm64-v8a)
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS=$(ls -d "$SDK_ROOT/build-tools/"* | sort -V | tail -n 1)
+          ANDROID_JAR=$(ls "$SDK_ROOT/platforms/"*/android.jar | sort -V | tail -n 1)
+
+          mkdir -p apk-build/lib/arm64-v8a
+
+          cp build-android/sapp/libnanoem.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/bundle/sokol/sokol_gles3.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/bundle/sokol/sokol_noop.so apk-build/lib/arm64-v8a/
+          cp build-android/emapp/plugins/ssb/plugin_ssb.so apk-build/lib/arm64-v8a/
+
+          cat > apk-build/AndroidManifest.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="com.nanoem.app"
+              android:versionCode="1"
+              android:versionName="0.1.0">
+
+              <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+              <uses-feature android:glEsVersion="0x00030000" android:required="true" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+              <application
+                  android:label="NanoEM"
+                  android:hasCode="false"
+                  android:extractNativeLibs="true"
+                  android:requestLegacyExternalStorage="true"
+                  android:debuggable="true">
+
+                  <activity
+                      android:name="android.app.NativeActivity"
+                      android:label="NanoEM"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.NoTitleBar.Fullscreen"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
+                      <meta-data
+                          android:name="android.app.lib_name"
+                          android:value="nanoem" />
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          "$BUILD_TOOLS/aapt2" link \
+            -I "$ANDROID_JAR" \
+            --manifest apk-build/AndroidManifest.xml \
+            -o apk-build/nanoem-unsigned.apk
+
+          (cd apk-build && zip -r nanoem-unsigned.apk lib/)
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 \
+            apk-build/nanoem-unsigned.apk \
+            apk-build/nanoem-aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore apk-build/debug.keystore \
+            -storepass android \
+            -alias androiddebugkey \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks apk-build/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --out apk-build/nanoem-arm64-debug.apk \
+            apk-build/nanoem-aligned.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nanoem-arm64-debug
+          path: apk-build/nanoem-arm64-debug.apk
