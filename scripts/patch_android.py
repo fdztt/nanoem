@@ -1044,3 +1044,172 @@ su = su.replace(old_get_utf8, new_get_utf8, 1)
 with open("emapp/src/StringUtils.cc", "w") as f:
     f.write(su)
 print("OK: StringUtils::getUtf8String di-patch untuk konversi UTF-16LE -> UTF-8 di Android")
+
+
+# 12. Factory Unicode asli untuk Android (tanpa ICU): semua string internal jadi UTF-8.
+#     Factory bawaan hanya menyalin byte mentah, jadi UTF-16LE (PMX) terpotong di huruf pertama
+#     dan Shift-JIS (PMD/VMD) tidak pernah dikonversi.
+def _cp932_tables():
+    dec = []
+    for code in list(range(0xA1, 0xE0)) + list(range(0x8140, 0xFCFD)):
+        try:
+            ch = code.to_bytes(1 if code < 0x100 else 2, "big").decode("cp932")
+        except UnicodeDecodeError:
+            continue
+        if len(ch) == 1:
+            dec.append((code, ord(ch)))
+    enc = {}
+    for _, u in dec:
+        enc[u] = int.from_bytes(chr(u).encode("cp932"), "big")
+    def emit(name, rows):
+        body = ",".join("{0x%04X,0x%04X}" % r for r in rows)
+        return "static const unsigned short %s[][2] = {%s};\n" % (name, body)
+    return emit("kCp932Decode", dec) + emit("kCp932Encode", sorted(enc.items()))
+
+codec_header = r"""
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace nanoem_android_codec {
+__TABLES__
+static uint32_t lookup(const unsigned short (*t)[2], size_t n, uint32_t key) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (t[mid][0] < key) lo = mid + 1; else hi = mid;
+    }
+    return (lo < n && t[lo][0] == key) ? t[lo][1] : 0;
+}
+static void putUtf8(std::string &s, uint32_t c) {
+    if (c < 0x80) {
+        s += char(c);
+    } else if (c < 0x800) {
+        s += char(0xC0 | (c >> 6)); s += char(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+        s += char(0xE0 | (c >> 12)); s += char(0x80 | ((c >> 6) & 0x3F)); s += char(0x80 | (c & 0x3F));
+    } else {
+        s += char(0xF0 | (c >> 18)); s += char(0x80 | ((c >> 12) & 0x3F));
+        s += char(0x80 | ((c >> 6) & 0x3F)); s += char(0x80 | (c & 0x3F));
+    }
+}
+static uint32_t nextUtf8(const unsigned char *&p) {
+    uint32_t c = *p++;
+    int n = 0;
+    if (c >= 0xF0) { c &= 0x07; n = 3; }
+    else if (c >= 0xE0) { c &= 0x0F; n = 2; }
+    else if (c >= 0xC0) { c &= 0x1F; n = 1; }
+    while (n-- > 0 && (*p & 0xC0) == 0x80) c = (c << 6) | (*p++ & 0x3F);
+    return c;
+}
+static void *dup(const std::string &s, nanoem_status_t *status) {
+    char *d = static_cast<char *>(std::calloc(s.size() + 1, 1));
+    if (d) std::memcpy(d, s.data(), s.size());
+    if (status) *status = d ? NANOEM_STATUS_SUCCESS : NANOEM_STATUS_ERROR_MALLOC_FAILED;
+    return d;
+}
+static nanoem_unicode_string_t *fromUtf8(void *, const nanoem_u8_t *in, nanoem_rsize_t len, nanoem_status_t *status) {
+    const char *s = reinterpret_cast<const char *>(in);
+    return static_cast<nanoem_unicode_string_t *>(dup(std::string(s, strnlen(s, len)), status));
+}
+static nanoem_unicode_string_t *fromUtf16(void *, const nanoem_u8_t *in, nanoem_rsize_t len, nanoem_status_t *status) {
+    std::string out;
+    for (nanoem_rsize_t i = 0; i + 1 < len; i += 2) {
+        uint32_t c = in[i] | (uint32_t(in[i + 1]) << 8);
+        if (c == 0) break;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 3 < len) {
+            const uint32_t low = in[i + 2] | (uint32_t(in[i + 3]) << 8);
+            if (low >= 0xDC00 && low <= 0xDFFF) {
+                c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+                i += 2;
+            }
+        }
+        putUtf8(out, c);
+    }
+    return static_cast<nanoem_unicode_string_t *>(dup(out, status));
+}
+static nanoem_unicode_string_t *fromCp932(void *, const nanoem_u8_t *in, nanoem_rsize_t len, nanoem_status_t *status) {
+    std::string out;
+    const size_t n = sizeof(kCp932Decode) / sizeof(kCp932Decode[0]);
+    for (nanoem_rsize_t i = 0; i < len && in[i]; i++) {
+        uint32_t code = in[i];
+        if (code < 0x80) { out += char(code); continue; }
+        if ((code >= 0x81 && code <= 0x9F) || (code >= 0xE0 && code <= 0xFC)) {
+            if (i + 1 >= len || !in[i + 1]) break; /* nama PMD/VMD bisa terpotong di tengah karakter */
+            code = (code << 8) | in[++i];
+        }
+        const uint32_t u = lookup(kCp932Decode, n, code);
+        putUtf8(out, u ? u : '?');
+    }
+    return static_cast<nanoem_unicode_string_t *>(dup(out, status));
+}
+static nanoem_u8_t *toUtf8(void *, const nanoem_unicode_string_t *string, nanoem_rsize_t *length, nanoem_status_t *status) {
+    const std::string out(string ? reinterpret_cast<const char *>(string) : "");
+    *length = out.size();
+    return static_cast<nanoem_u8_t *>(dup(out, status));
+}
+static nanoem_u8_t *toUtf16(void *, const nanoem_unicode_string_t *string, nanoem_rsize_t *length, nanoem_status_t *status) {
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(string ? reinterpret_cast<const char *>(string) : "");
+    std::string out;
+    auto put = [&out](uint32_t v) { out += char(v & 0xFF); out += char(v >> 8); };
+    while (*p) {
+        uint32_t c = nextUtf8(p);
+        if (c >= 0x10000) { c -= 0x10000; put(0xD800 | (c >> 10)); put(0xDC00 | (c & 0x3FF)); }
+        else put(c);
+    }
+    *length = out.size();
+    out += '\0'; /* terminator UTF-16 dua byte */
+    return static_cast<nanoem_u8_t *>(dup(out, status));
+}
+static nanoem_u8_t *toCp932(void *, const nanoem_unicode_string_t *string, nanoem_rsize_t *length, nanoem_status_t *status) {
+    const unsigned char *p = reinterpret_cast<const unsigned char *>(string ? reinterpret_cast<const char *>(string) : "");
+    std::string out;
+    const size_t n = sizeof(kCp932Encode) / sizeof(kCp932Encode[0]);
+    while (*p) {
+        const uint32_t c = nextUtf8(p);
+        if (c < 0x80) { out += char(c); continue; }
+        const uint32_t code = c < 0x10000 ? lookup(kCp932Encode, n, c) : 0;
+        if (code > 0xFF) { out += char(code >> 8); out += char(code & 0xFF); }
+        else out += char(code ? code : '?');
+    }
+    *length = out.size();
+    return static_cast<nanoem_u8_t *>(dup(out, status));
+}
+static void destroyString(void *, nanoem_unicode_string_t *s) { std::free(s); }
+static void destroyBytes(void *, nanoem_u8_t *s) { std::free(s); }
+static void install(nanoem_unicode_string_factory_t *f) {
+    if (!f) return;
+    nanoemUnicodeStringFactorySetConvertFromUtf8Callback(f, fromUtf8);
+    nanoemUnicodeStringFactorySetConvertFromUtf16Callback(f, fromUtf16);
+    nanoemUnicodeStringFactorySetConvertFromCp932Callback(f, fromCp932);
+    nanoemUnicodeStringFactorySetConvertToUtf8Callback(f, toUtf8);
+    nanoemUnicodeStringFactorySetConvertToUtf16Callback(f, toUtf16);
+    nanoemUnicodeStringFactorySetConvertToCp932Callback(f, toCp932);
+    nanoemUnicodeStringFactorySetDestroyStringCallback(f, destroyString);
+    nanoemUnicodeStringFactorySetDestroyByteArrayCallback(f, destroyBytes);
+}
+} // namespace nanoem_android_codec
+"""
+with open("emapp/src/nanoem_android_codec.h", "w") as f:
+    f.write(codec_header.replace("__TABLES__", _cp932_tables()))
+
+with open("emapp/src/CommonInclude.cc", "r") as f:
+    ci = f.read()
+ci_old = "    return nanoemUnicodeStringFactoryCreate(status);\n}"
+ci_new = """#if defined(__ANDROID__)
+    nanoem_unicode_string_factory_t *factory = nanoemUnicodeStringFactoryCreate(status);
+    nanoem_android_codec::install(factory);
+    return factory;
+#else
+    return nanoemUnicodeStringFactoryCreate(status);
+#endif
+}"""
+assert ci_old in ci, "Target CreateEXT di CommonInclude.cc tidak ditemukan!"
+ci = ci.replace(ci_old, ci_new, 1)
+ci_marker = 'extern "C" {\n'
+assert ci_marker in ci
+ci = ci.replace(ci_marker, '#if defined(__ANDROID__)\n#include "nanoem_android_codec.h"\n#endif\n\n' + ci_marker, 1)
+with open("emapp/src/CommonInclude.cc", "w") as f:
+    f.write(ci)
+print("OK: factory Unicode UTF-8 / UTF-16LE / CP932 terpasang")
