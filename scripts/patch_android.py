@@ -37,7 +37,7 @@ new_exact = (
     "    FileUtils::canonicalizePathSeparator(executableDirPath);\n"
     "    String pluginDirPath(executableDirPath.data());\n"
     "    mkdir(\"/sdcard/NanoEM\", 0775);\n"
-    "    static auto crashHandler = [](int sig) {\n        const char *name = (sig == SIGSEGV) ? \"SIGSEGV\" : (sig == SIGABRT) ? \"SIGABRT\" : \"SIGNAL\";\n        nanoem_log_line(\"CRASH\", name);\n        std::_Exit(128 + sig);\n    };\n    std::signal(SIGSEGV, crashHandler);\n    std::signal(SIGABRT, crashHandler);\n    nanoem_log_line(\"BOOT\", \"NanoEM Android started\");\n"
+    "    static auto crashHandler = [](int sig) {\n        const char *name = (sig == SIGSEGV) ? \"SIGSEGV\" : (sig == SIGABRT) ? \"SIGABRT\" : \"SIGNAL\";\n        nanoem_log_line(\"CRASH\", name);\n        ::_Exit(128 + sig);\n    };\n    std::signal(SIGSEGV, crashHandler);\n    std::signal(SIGABRT, crashHandler);\n    nanoem_log_line(\"BOOT\", \"NanoEM Android started\");\n"
     "    nanoem_load_layout_json();\n"
     "#else\n"
     "    wai_getExecutablePath(executablePathBuffer, sizeof(executablePathBuffer), &executableDirPathSize);\n"
@@ -372,8 +372,11 @@ old_svc = (
     '                if (func("glDispatchCompute")) {'
 )
 new_svc = (
-    '            // Force CPU skin deformer on Android GLES3 (disable compute shader skinning)\n'
-    '            if (false) {'
+    '            if (void *handle = bx::dlopen("libEGL.so")) {\n'
+    '                using PFN_glXGetProcAddress = internal::OpenGLComputeShaderSkinDeformerFactory::PFN_GetProcAddress;\n'
+    '                auto func = reinterpret_cast<PFN_glXGetProcAddress>(bx::dlsym(handle, "eglGetProcAddress"));\n'
+    '                // Force CPU skin deformer on Android GLES3 (disable compute shader skinning)\n'
+    '                if (false && func && func("glDispatchCompute")) {'
 )
 assert old_svc in svc
 svc = svc.replace(old_svc, new_svc, 1)
