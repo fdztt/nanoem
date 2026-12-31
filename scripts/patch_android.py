@@ -201,12 +201,6 @@ static void vmFrame(sapp::MainWindow *window) {
     }
     if (g_vm.releaseIn > 0 && --g_vm.releaseIn == 0) releaseView(window);
     for (int i = 0; i < BTN_COUNT; i++) if (g_nanoemBtnFlash[i] > 0) g_nanoemBtnFlash[i]--;
-    if (g_nanoemTouchMode == 1 && g_vm.viewportActive && !g_vm.gesture && !g_vm.longDone && !g_vm.viewportMoved &&
-        !g_vm.src[0] && !g_vm.src[1] && !g_vm.src[2] && vmNow() - g_vm.startTime >= g_nanoemHoldDelay) {
-        vmClick(window, 1);
-        g_vm.longDone = true;
-        g_vm.dragArmed = false;
-    }
 }
 
 static int hitButton(float fx, float fy) {
@@ -355,11 +349,6 @@ static void viewportDown(sapp::MainWindow *window, const sapp_touchpoint &tp) {
         g_vm.dragArmed = false;
         mousePress(window, dragIndex(), SRC_VIEW, vmLogical(tp.pos_x, tp.pos_y));
     }
-    else {
-        /* ketuk lalu geser: hanya kalau cepat DAN di tempat yang sama; tombol baru ditahan setelah jari bergerak */
-        g_vm.dragArmed = g_nanoemTapDrag && g_vm.startTime - g_vm.tapTime < 0.25 &&
-            std::hypot(tp.pos_x - g_vm.tapX, tp.pos_y - g_vm.tapY) < 80.0f;
-    }
 }
 
 static void viewportMove(sapp::MainWindow *window, const sapp_touchpoint &tp, float fw, float fh) {
@@ -372,12 +361,6 @@ static void viewportMove(sapp::MainWindow *window, const sapp_touchpoint &tp, fl
         window->handleMouseMove(vmLogical(tp.pos_x, tp.pos_y), currentMods());
         return;
     }
-    if (g_vm.dragArmed) {
-        if (!far) return; /* lastX tetap, gerakan awal tidak hilang */
-        g_vm.dragArmed = false;
-        releaseView(window);
-        mousePress(window, dragIndex(), SRC_VIEW, vmCursorPos());
-    }
     g_vm.lastX = tp.pos_x;
     g_vm.lastY = tp.pos_y;
     g_nanoemCursorX = vmClamp(g_nanoemCursorX + (dx * g_nanoemSensitivity) / fw, 0.0f, 0.999f);
@@ -388,16 +371,8 @@ static void viewportMove(sapp::MainWindow *window, const sapp_touchpoint &tp, fl
 static void viewportUp(sapp::MainWindow *window, const sapp_touchpoint &tp, bool ended) {
     g_vm.viewportActive = false;
     g_vm.dragArmed = false;
-    const bool isTap = ended && !g_vm.viewportMoved && !g_vm.longDone && vmNow() - g_vm.startTime < 0.3;
-    if (g_nanoemTouchMode == 1 && isTap) {
-        vmClick(window, 0);
-        g_vm.tapTime = vmNow();
-        g_vm.tapX = tp.pos_x;
-        g_vm.tapY = tp.pos_y;
-    }
-    else if (g_nanoemTouchMode != 1 || (g_vm.viewportMoved && !g_vm.longDone)) {
-        g_vm.releaseIn = 5;
-    }
+    /* mode kursor: sentuhan bebas hanya menggeser kursor, tidak pernah mengklik */
+    if (g_nanoemTouchMode != 1) g_vm.releaseIn = 5;
 }
 
 static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
@@ -465,7 +440,7 @@ static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
             if (!g_vm.viewportActive) {
                 viewportDown(window, tp);
             }
-            else if (!g_vm.gesture && !g_nanoemHold) {
+            else if (!g_vm.gesture && !g_nanoemHold && g_nanoemTouchMode != 1) {
                 releaseView(window);
                 g_vm.gesture = true;
                 g_vm.dragArmed = false;
@@ -718,14 +693,11 @@ overlay = r"""{
                     g_nanoemTouchMode == 1 ? "Mode: Kursor" : "Mode: Sentuh langsung", on);
                 button(HUD_VIBRATE, 0.66f, 0.14f, 0.96f, 0.23f,
                     g_nanoemVibrate ? "Getar: ON" : "Getar: OFF", g_nanoemVibrate ? on : off);
-                button(HUD_TAPDRAG, 0.35f, 0.14f, 0.65f, 0.23f,
-                    g_nanoemTapDrag ? "Ketuk-geser: ON" : "Ketuk-geser: OFF", g_nanoemTapDrag ? on : off);
                 slider(HUD_SLIDER_SENS, 0.25f, 0.33f, "Sensitivitas", (g_nanoemSensitivity - 0.2f) / 2.8f);
                 slider(HUD_SLIDER_SCROLL, 0.35f, 0.43f, "Scroll UP/DN", (g_nanoemScrollSpeed - 0.05f) / 4.95f);
                 slider(HUD_SLIDER_OPACITY, 0.45f, 0.53f, "Opasitas", opacity);
                 slider(HUD_SLIDER_SIZE, 0.55f, 0.63f, "Ukuran tombol", (g_nanoemSize - 0.5f) / 1.5f);
                 slider(HUD_SLIDER_GEAR, 0.65f, 0.73f, "Ukuran CFG", (g_nanoemGearSize - 0.5f) / 1.5f);
-                slider(HUD_SLIDER_DELAY, 0.75f, 0.83f, "Lama tahan", g_nanoemHoldDelay - 0.2f);
             }
             else {
                 for (int i = 0; i < 19; i++) {
@@ -2831,10 +2803,12 @@ for _id, _field in (("start", "m_from"), ("end", "m_to")):
         "        s_%(id)sEdited = true;\n"
         "    }\n"
         "    if (s_%(id)sEdited && !ImGui::IsItemActive()) {\n"
+        "        segment.%(flag)s = true;\n"
         "        project->setPlayingSegment(segment);\n"
         "        s_%(id)sEdited = false;\n"
         "    }\n"
-    ) % {"id": _id, "field": _field, "call": _call}
+    ) % {"id": _id, "field": _field, "call": _call,
+         "flag": "m_enableFrom" if _id == "start" else "m_enableTo"}
     with open(_iw, "w") as f:
         f.write(_src[:_i] + _new + _src[_j:])
 print("OK: kolom From/To diperbaiki")
@@ -3081,3 +3055,19 @@ for _p in glob.glob("emapp/src/**/*.cc", recursive=True) + glob.glob("sapp/src/*
 if not _hits:
     print("PERINGATAN: target menu Exit tidak ditemukan, Exit belum berfungsi")
 _wr(_main, _rd(_main) + 'extern "C" void nanoem_request_exit(void) { __atomic_store_n(&g_nanoemExit, 1, __ATOMIC_RELEASE); }\n')
+
+# 29. Ekspor video memakai From/To dari panel Play (sebelumnya selalu dari 0 sampai durasi project)
+_one("emapp/src/internal/CapturingPassState.cc",
+     "    m_exportFrameIndexRange.second = parent->stateController()->currentProject()->duration();\n",
+     "    const Project *current = parent->stateController()->currentProject();\n"
+     "    const TimelineSegment segment(current->playingSegment());\n"
+     "    m_exportFrameIndexRange.second = glm::min(segment.frameIndexTo(current->duration()), current->duration());\n"
+     "    m_exportFrameIndexRange.first =\n"
+     "        glm::min(segment.frameIndexFrom(), nanoem_frame_index_t(m_exportFrameIndexRange.second));\n")
+print("OK: ekspor video mengikuti From/To")
+
+# 30. Tombol/gestur Kembali Android diabaikan; keluar hanya lewat menu File > Exit
+_one("dependencies/sokol/sokol_app.h",
+     "        */\n        _sapp_android_shutdown();\n        return true;\n",
+     "        */\n        return true;\n")
+print("OK: tombol Kembali dimatikan")
