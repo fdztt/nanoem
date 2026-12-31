@@ -15,15 +15,6 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Kemas source asli (untuk dicek)
-        run: zip -qr source-nanoem.zip emapp/src emapp/include sapp
-
-      - name: Upload source asli
-        uses: actions/upload-artifact@v4
-        with:
-          name: source-nanoem
-          path: source-nanoem.zip
-
       - name: Install Ninja dan yaml-cpp (host)
         run: sudo apt-get update && sudo apt-get install -y ninja-build libyaml-cpp-dev
 
@@ -187,15 +178,17 @@ jobs:
               <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
               <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
 
+              <uses-permission android:name="android.permission.VIBRATE" />
+
               <application
                   android:label="NanoEM"
-                  android:icon="@mipmap/ic_launcher"
-                  android:hasCode="false"
+                  android:hasCode="true"
                   android:extractNativeLibs="true"
                   android:requestLegacyExternalStorage="true">
 
                   <activity
-                      android:name="android.app.NativeActivity"
+                      android:name="com.nanoem.app.NanoActivity"
+                      android:windowSoftInputMode="adjustNothing"
                       android:label="NanoEM"
                       android:exported="true"
                       android:theme="@style/NanoTheme"
@@ -232,22 +225,6 @@ jobs:
               </style>
           </resources>
           EOF
-          # Ikon aplikasi (adaptive icon) dari android/icon_foreground.png
-          mkdir -p apk-build/res/mipmap-xxxhdpi apk-build/res/mipmap-anydpi-v26
-          cp android/icon_foreground.png apk-build/res/mipmap-xxxhdpi/ic_fg.png
-          cat > apk-build/res/values/colors.xml << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <resources>
-              <color name="ic_bg">#FFFFFF</color>
-          </resources>
-          EOF
-          cat > apk-build/res/mipmap-anydpi-v26/ic_launcher.xml << 'EOF'
-          <?xml version="1.0" encoding="utf-8"?>
-          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
-              <background android:drawable="@color/ic_bg" />
-              <foreground android:drawable="@mipmap/ic_fg" />
-          </adaptive-icon>
-          EOF
           "$BUILD_TOOLS/aapt2" compile --dir apk-build/res -o apk-build/res.zip
 
           "$BUILD_TOOLS/aapt2" link \
@@ -259,7 +236,64 @@ jobs:
             -o apk-build/nanoem-unsigned.apk \
             apk-build/res.zip
 
-          (cd apk-build && zip -r nanoem-unsigned.apk lib/)
+          mkdir -p apk-build/java/com/nanoem/app apk-build/classes
+          cat > apk-build/java/com/nanoem/app/NanoActivity.java << 'EOF'
+          package com.nanoem.app;
+
+          import android.app.AlertDialog;
+          import android.app.NativeActivity;
+          import android.os.*;
+          import android.view.*;
+          import android.view.inputmethod.EditorInfo;
+          import android.widget.EditText;
+
+          public class NanoActivity extends NativeActivity {
+              static { System.loadLibrary("nanoem"); }
+              static native int nativePoll();
+              static native void nativeText(byte[] utf8);
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private AlertDialog dialog;
+              private final Runnable poll = new Runnable() {
+                  public void run() {
+                      int flags = nativePoll();
+                      if ((flags & 1) != 0) showKeyboard();
+                      if ((flags & 2) != 0) {
+                          Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+                          v.vibrate(VibrationEffect.createOneShot(25, VibrationEffect.DEFAULT_AMPLITUDE));
+                      }
+                      handler.postDelayed(this, 30);
+                  }
+              };
+              @Override protected void onResume() { super.onResume(); handler.post(poll); }
+              @Override protected void onPause() { handler.removeCallbacks(poll); super.onPause(); }
+
+              private void showKeyboard() {
+                  if (dialog != null && dialog.isShowing()) return;
+                  final EditText edit = new EditText(this);
+                  edit.setSingleLine(true);
+                  edit.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                      | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+                  dialog = new AlertDialog.Builder(this).setView(edit)
+                      .setPositiveButton("OK", (d, w) -> send(edit))
+                      .setNegativeButton("Batal", null).create();
+                  edit.setOnEditorActionListener((v, action, event) -> { send(edit); dialog.dismiss(); return true; });
+                  Window window = dialog.getWindow();
+                  window.setGravity(Gravity.TOP);
+                  window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                      | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+                  dialog.show();
+                  edit.requestFocus();
+              }
+              private void send(EditText edit) {
+                  nativeText(edit.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+              }
+          }
+          EOF
+          javac -encoding utf-8 --release 8 -cp "$ANDROID_JAR" -d apk-build/classes apk-build/java/com/nanoem/app/NanoActivity.java
+          "$BUILD_TOOLS/d8" --min-api 26 --lib "$ANDROID_JAR" --output apk-build $(find apk-build/classes -name '*.class')
+
+          (cd apk-build && zip -r nanoem-unsigned.apk lib/ classes.dex)
 
           "$BUILD_TOOLS/zipalign" -f -p 4 \
             apk-build/nanoem-unsigned.apk \
