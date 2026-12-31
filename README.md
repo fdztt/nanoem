@@ -1,73 +1,61 @@
-# NanoEM Android (Beta)
+# NanoEM Android
 
-Port [nanoem](https://github.com/hkrn/nanoem), editor motion yang kompatibel dengan MikuMikuDance (MMD), ke Android.
+Port Android tidak resmi dari [nanoem](https://github.com/hkrn/nanoem) karya hkrn, aplikasi animasi model MMD.
 
-> Status: **beta**. Sebagian fitur masih perlu dites di HP.
+Info terkini per **31 Desember 2026**.
 
-## Kebutuhan
+## Perubahan terbaru
 
-- Android 8.0 (API 26) atau lebih baru
-- Perangkat arm64-v8a dengan OpenGL ES 3.0
-- Izin **Akses semua file** (aktifkan di pengaturan aplikasi Android)
+- Tombol atau gestur **Kembali** diabaikan, jadi aplikasi tidak tertutup tanpa sengaja. Keluar lewat **File > Exit**.
+- Di mode kursor, sentuhan di area bebas hanya menggeser kursor. Ketuk, tahan, ketuk lalu geser, geser 2 jari, dan cubit dimatikan.
+- Ekspor video mengikuti **From/To** dari panel Play.
+- Mengubah angka From/To otomatis mengaktifkan kotak centangnya.
 
-## Build (GitHub Actions)
+> Perubahan di atas sudah diterapkan di `scripts/patch_android.py`, tetapi belum diuji di HP.
 
-1. Isi secret repo: `KEYSTORE_BASE64` dan `KEYSTORE_PASSWORD` (alias key: `nanoem`).
-2. Buka tab **Actions** > **Build NanoEM Android** > **Run workflow**.
-3. Unduh `nanoem-arm64.apk` dari **Releases** (`build-<nomor>`).
+## Kebutuhan perangkat
 
-File utama:
-
-- `.github/workflows/android.yml`: proses build dan `NanoActivity.java`
-- `scripts/patch_android.py`: semua penyesuaian Android
-
-## Kontrol (mode Kursor)
-
-| Gerakan | Fungsi |
-|---|---|
-| Geser 1 jari | Gerakkan kursor |
-| Ketuk | Klik kiri |
-| Tahan | Klik kanan |
-| Ketuk lalu geser | Drag |
-| Geser 2 jari | Drag klik tengah |
-| Cubit | Scroll / zoom |
-
-Tombol **CFG** membuka pengaturan: mode sentuh, getar, sensitivitas, kecepatan scroll, opasitas, ukuran, dan posisi tombol.
-
-## Fitur
-
-Nomor = bagian di `patch_android.py`.
-
-| Kelompok | Fitur |
-|---|---|
-| Kontrol dan tampilan | Kontrol Sentuh (1), Menu Gear (5), UI Scale (16), Viewport (17), Keyboard & Getar (18), From/To (22), Kotak Teks (25), Kolom Angka (26), UI Bolong (27), Exit (28) |
-| File | File Browser (6, 7), Form Simpan (13), New Project (13b) |
-| Model dan grafis | Tekstur (8, 10), Teks Jepang (11, 12), Bayangan Lantai (19) |
-| Video, audio, physics | Export MP4 (14), Fix Export (15, 20), Sync Audio (21), FPS Physics (24) |
-| Sistem | Dasar Android (2-4), Log (8b, 9), Jejak Crash (23) |
+- Android 8.0 ke atas
+- Prosesor 64-bit (arm64-v8a)
+- OpenGL ES 3.0
+- Izin **Akses semua file** untuk NanoEM (aktifkan di Pengaturan HP)
 
 ## Folder
 
-Semua ada di `/sdcard/NanoEM/`:
+| Lokasi | Isi |
+|---|---|
+| `/sdcard/NanoEM/` | Folder kerja aplikasi |
+| `/sdcard/NanoEM/Project/` | Project dan info project |
+| `/sdcard/NanoEM/nanoem_debug.log` | Catatan error |
+| `input_layout.json` | Tata letak tombol dan pengaturan sentuh |
 
-- `Project`, `Model`, `Motion Model`, `Pose`
-- `Motion Kamera`, `Motion Cahaya`
-- `Video` (MP4), `Gambar` (PNG/JPG)
-- `nanoem_debug.log`: log error dan crash
-- `input_layout.json`: pengaturan tombol
-- `ui_scale.txt`: ukuran tampilan
+## Kontrol sentuh
 
-## Catatan
+Ketuk ikon **CFG** untuk membuka pengaturan. Ikon itu bisa digeser.
 
-- **Exit** tidak menyimpan project. Simpan dulu sebelum keluar.
-- Kotak teks di form dibatasi 60 karakter.
-- Ekspor video disarankan 720p.
-- **UI Scale** berlaku setelah aplikasi dibuka ulang.
+| Mode | Sentuhan di area bebas |
+|---|---|
+| Kursor (mouse virtual) | 1 jari hanya menggeser kursor. Klik memakai tombol di layar. |
+| Sentuh langsung | 1 jari klik dan geser. 2 jari untuk geser dan cubit. |
 
-## Lapor Bug
+Tombol di layar: LMB, RMB, MMB, UP, DN, SHF, CTL, HOLD, HIDE, UNDO, REDO, COPY, PASTE, `|<`, PREV, PLAY, NEXT, ESC, KB.
 
-Sebut nama fitur dan masalahnya, lalu lampirkan `nanoem_debug.log`.
+Di panel CFG, Anda bisa mengatur sensitivitas, kecepatan scroll, opasitas, ukuran tombol, getar, serta posisi dan tampil/tidaknya tombol.
 
-## Kredit
+## Ekspor video
 
-Berdasarkan [nanoem](https://github.com/hkrn/nanoem) oleh hkrn. Lisensi mengikuti berkas lisensi proyek asli.
+1. Atur **From** dan **To** di panel Play.
+2. Buka menu ekspor video.
+3. Periksa rentang dan resolusi (bawaan 720p), lalu lanjutkan.
+
+Video diekspor sebagai MP4 60 fps. Jika gagal, coba 720p dan periksa `nanoem_debug.log`.
+
+## Build APK
+
+1. Di repository GitHub, isi secret `KEYSTORE_BASE64` dan `KEYSTORE_PASSWORD` (alias kunci: `nanoem`).
+2. Buka **Actions > Build NanoEM Android > Run workflow**.
+3. Unduh `nanoem-arm64.apk` dari **Releases**.
+
+## Lisensi
+
+Mengikuti lisensi nanoem asli. Lihat `LICENSE.md`.
