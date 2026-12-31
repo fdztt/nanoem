@@ -6,8 +6,8 @@ hud_decl = r"""extern "C" {
   extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen, g_nanoemFormOpen;
   extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;
   extern float g_nanoemSize, g_nanoemGearSize, g_nanoemHoldDelay, g_nanoemScrollSpeed, g_nanoemGearRX, g_nanoemGearRY;
-  extern float g_nanoemBtnX[18], g_nanoemBtnY[18], g_nanoemBtnScale[18], g_nanoemBtnRect[18][4], g_nanoemHit[48][4];
-  extern int g_nanoemBtnVis[18], g_nanoemBtnDown[18], g_nanoemBtnFlash[18], g_nanoemHitId[48], g_nanoemHitCount;
+  extern float g_nanoemBtnX[19], g_nanoemBtnY[19], g_nanoemBtnScale[19], g_nanoemBtnRect[19][4], g_nanoemHit[48][4];
+  extern int g_nanoemBtnVis[19], g_nanoemBtnDown[19], g_nanoemBtnFlash[19], g_nanoemHitId[48], g_nanoemHitCount;
   extern int g_nanoemModShift, g_nanoemModCtrl, g_nanoemHold, g_nanoemHudHidden, g_nanoemAction;
   extern int g_nanoemTapDrag, g_nanoemTab, g_nanoemEdit, g_nanoemSelected, g_nanoemPressed;
   void nanoem_save_layout_json(void);
@@ -83,7 +83,7 @@ touch_helper = r"""
 namespace {
 enum BtnId {
     BTN_LMB = 0, BTN_RMB, BTN_MMB, BTN_SCROLL_UP, BTN_SCROLL_DOWN, BTN_SHIFT, BTN_CTRL, BTN_HOLD, BTN_HIDE,
-    BTN_UNDO, BTN_ESC = 17, BTN_COUNT = 18
+    BTN_UNDO, BTN_ESC = 17, BTN_KB = 18, BTN_COUNT = 19
 };
 /* sumber yang sedang menahan sebuah tombol mouse; mouse baru dilepas kalau semua sumber lepas */
 enum { SRC_VIEW = 1, SRC_BUTTON = 2, SRC_HOLD = 4 };
@@ -180,7 +180,14 @@ static void vmFrame(sapp::MainWindow *window) {
             int extra = *s >= 0xF0 ? 3 : *s >= 0xE0 ? 2 : *s >= 0xC0 ? 1 : 0;
             uint32_t cp = extra ? (*s & (0x3F >> extra)) : *s;
             for (++s; extra && (*s & 0xC0) == 0x80; --extra, ++s) cp = (cp << 6) | (*s & 0x3F);
-            window->handleChar(cp);
+            if (cp == 8 || cp == 10) {
+                const sapp_keycode key = cp == 8 ? SAPP_KEYCODE_BACKSPACE : SAPP_KEYCODE_ENTER;
+                window->handleKeyDown(key);
+                window->handleKeyUp(key);
+            }
+            else {
+                window->handleChar(cp);
+            }
         }
         __atomic_store_n(&g_nanoemTextReady, 0, __ATOMIC_RELEASE);
     }
@@ -312,6 +319,7 @@ static void onButtonDown(sapp::MainWindow *window, int btn, int pid) {
         break;
     case BTN_HIDE: g_nanoemHudHidden = !g_nanoemHudHidden; break;
     case BTN_ESC:  window->handleKeyDown(SAPP_KEYCODE_ESCAPE); break;
+    case BTN_KB:    g_nanoemKbRequest = 2; break;
     default: g_nanoemAction = btn; break;
     }
 }
@@ -631,8 +639,8 @@ with open(path, "r") as f:
 overlay = r"""{
     const ImVec2 size = ImGui::GetIO().DisplaySize;
     ImDrawList *list = ImGui::GetForegroundDrawList();
-    static const char *const kLabels[18] = { "LMB", "RMB", "MMB", "UP", "DN", "SHF", "CTL", "HOLD", "HIDE", "UNDO",
-        "REDO", "COPY", "PASTE", "|<", "PREV", "PLAY", "NEXT", "ESC" };
+    static const char *const kLabels[19] = { "LMB", "RMB", "MMB", "UP", "DN", "SHF", "CTL", "HOLD", "HIDE", "UNDO",
+        "REDO", "COPY", "PASTE", "|<", "PREV", "PLAY", "NEXT", "ESC", "KB" };
     const float opacity = g_nanoemOpacity;
     auto rgba = [](int r, int g, int b, float a) { return IM_COL32(r, g, b, (int) (a * 255.0f)); };
     auto textCenter = [&](const ImVec2 &p0, const ImVec2 &p1, const char *txt, ImU32 col) {
@@ -641,7 +649,7 @@ overlay = r"""{
     };
     g_nanoemHitCount = 0;
 
-    for (int i = 0; i < 18; i++) {
+    for (int i = 0; i < 19; i++) {
         const float s = g_nanoemSize * g_nanoemBtnScale[i];
         const float w = 0.056f * s, h = 0.100f * s;
         const float x0 = std::fmin(std::fmax(g_nanoemBtnX[i] - w * 0.5f, 0.0f), 1.0f - w);
@@ -743,9 +751,9 @@ overlay = r"""{
                 slider(HUD_SLIDER_DELAY, 0.75f, 0.83f, "Lama tahan", g_nanoemHoldDelay - 0.2f);
             }
             else {
-                for (int i = 0; i < 18; i++) {
-                    const float x0 = 0.04f + (i % 6) * 0.155f, y0 = 0.17f + (i / 6) * 0.20f;
-                    button(HUD_TOGGLE + i, x0, y0, x0 + 0.14f, y0 + 0.17f, kLabels[i],
+                for (int i = 0; i < 19; i++) {
+                    const float x0 = 0.04f + (i % 7) * 0.133f, y0 = 0.17f + (i / 7) * 0.22f;
+                    button(HUD_TOGGLE + i, x0, y0, x0 + 0.12f, y0 + 0.19f, kLabels[i],
                         (i == 8 || g_nanoemBtnVis[i]) ? IM_COL32(45, 130, 75, 255) : off);
                 }
             }
@@ -772,8 +780,8 @@ extern "C" {
   extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;
   extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;
   extern float g_nanoemSize, g_nanoemGearSize, g_nanoemHoldDelay, g_nanoemScrollSpeed, g_nanoemGearRX, g_nanoemGearRY;
-  extern float g_nanoemBtnX[18], g_nanoemBtnY[18], g_nanoemBtnScale[18], g_nanoemBtnRect[18][4], g_nanoemHit[48][4];
-  extern int g_nanoemBtnVis[18], g_nanoemBtnDown[18], g_nanoemBtnFlash[18], g_nanoemHitId[48], g_nanoemHitCount;
+  extern float g_nanoemBtnX[19], g_nanoemBtnY[19], g_nanoemBtnScale[19], g_nanoemBtnRect[19][4], g_nanoemHit[48][4];
+  extern int g_nanoemBtnVis[19], g_nanoemBtnDown[19], g_nanoemBtnFlash[19], g_nanoemHitId[48], g_nanoemHitCount;
   extern int g_nanoemModShift, g_nanoemModCtrl, g_nanoemHold, g_nanoemHudHidden, g_nanoemAction;
   extern int g_nanoemTapDrag, g_nanoemTab, g_nanoemEdit, g_nanoemSelected, g_nanoemPressed;
   void nanoem_save_layout_json(void);
@@ -803,19 +811,19 @@ extern "C" {
   float g_nanoemCursorX = 0.5f, g_nanoemCursorY = 0.5f, g_nanoemGearX = 0.93f, g_nanoemGearY = 0.16f;
   float g_nanoemSensitivity = 1.2f, g_nanoemOpacity = 0.85f;
   float g_nanoemSize = 1.0f, g_nanoemGearSize = 1.0f, g_nanoemHoldDelay = 0.5f, g_nanoemScrollSpeed = 1.0f, g_nanoemGearRX = 0, g_nanoemGearRY = 0;
-  float g_nanoemBtnX[18], g_nanoemBtnY[18], g_nanoemBtnScale[18], g_nanoemBtnRect[18][4], g_nanoemHit[48][4];
-  int g_nanoemBtnVis[18], g_nanoemBtnDown[18], g_nanoemBtnFlash[18], g_nanoemHitId[48], g_nanoemHitCount = 0;
+  float g_nanoemBtnX[19], g_nanoemBtnY[19], g_nanoemBtnScale[19], g_nanoemBtnRect[19][4], g_nanoemHit[48][4];
+  int g_nanoemBtnVis[19], g_nanoemBtnDown[19], g_nanoemBtnFlash[19], g_nanoemHitId[48], g_nanoemHitCount = 0;
   int g_nanoemModShift = 0, g_nanoemModCtrl = 0, g_nanoemHold = 0, g_nanoemHudHidden = 0, g_nanoemAction = -1;
   int g_nanoemVibrate = 1, g_nanoemBuzz = 0, g_nanoemKbRequest = 0, g_nanoemTextReady = 0;
   char g_nanoemText[512] = {0};
   int g_nanoemTapDrag = 1, g_nanoemTab = 0, g_nanoemEdit = 0, g_nanoemSelected = -1, g_nanoemPressed = 0;
 
   void nanoem_reset_layout(void) {
-      static const float x[18] = {0.480f, 0.5405f, 0.601f, 0.722f, 0.7825f, 0.843f, 0.9035f, 0.6615f, 0.964f,
-                                  0.480f, 0.5405f, 0.601f, 0.6615f, 0.722f, 0.7825f, 0.843f, 0.9035f, 0.964f};
-      for (int i = 0; i < 18; i++) {
+      static const float x[19] = {0.480f, 0.5405f, 0.601f, 0.722f, 0.7825f, 0.843f, 0.9035f, 0.6615f, 0.964f,
+                                  0.480f, 0.5405f, 0.601f, 0.6615f, 0.722f, 0.7825f, 0.843f, 0.9035f, 0.964f, 0.964f};
+      for (int i = 0; i < 19; i++) {
           g_nanoemBtnX[i] = x[i];
-          g_nanoemBtnY[i] = i < 9 ? 0.825f : 0.935f;
+          g_nanoemBtnY[i] = i == 18 ? 0.70f : i < 9 ? 0.825f : 0.935f;
           g_nanoemBtnScale[i] = 1.0f;
           g_nanoemBtnVis[i] = (i == 5 || i == 6) ? 0 : 1;
       }
@@ -857,7 +865,7 @@ extern "C" {
 
   static void nanoem_write_array(FILE *fp, const char *key, const float *v) {
       std::fprintf(fp, ",\n  \"%s\": [", key);
-      for (int i = 0; i < 18; i++) std::fprintf(fp, "%s%.4f", i ? "," : "", v[i]);
+      for (int i = 0; i < 19; i++) std::fprintf(fp, "%s%.4f", i ? "," : "", v[i]);
       std::fprintf(fp, "]");
   }
   void nanoem_save_layout_json(void) {
@@ -873,8 +881,8 @@ extern "C" {
           "  \"gearX\": %.4f,\n  \"gearY\": %.4f",
           g_nanoemTouchMode == 1 ? "cursor" : "touch", g_nanoemOpacity, g_nanoemSensitivity, g_nanoemSize,
           g_nanoemGearSize, g_nanoemHoldDelay, g_nanoemTapDrag, g_nanoemScrollSpeed, g_nanoemGearX, g_nanoemGearY);
-      float vis[18];
-      for (int i = 0; i < 18; i++) vis[i] = g_nanoemBtnVis[i] ? 1.0f : 0.0f;
+      float vis[19];
+      for (int i = 0; i < 19; i++) vis[i] = g_nanoemBtnVis[i] ? 1.0f : 0.0f;
       std::fprintf(fp, ",\n  \"vibrate\": %d", g_nanoemVibrate);
       nanoem_write_array(fp, "buttonX", g_nanoemBtnX);
       nanoem_write_array(fp, "buttonY", g_nanoemBtnY);
@@ -918,8 +926,8 @@ extern "C" {
       std::fclose(fp);
       buf[n] = 0;
       if (std::strstr(buf, "\"inputMode\": \"touch\"")) g_nanoemTouchMode = 0;
-      float tapDrag = 1.0f, vis[18];
-      for (int i = 0; i < 18; i++) vis[i] = g_nanoemBtnVis[i] ? 1.0f : 0.0f;
+      float tapDrag = 1.0f, vis[19];
+      for (int i = 0; i < 19; i++) vis[i] = g_nanoemBtnVis[i] ? 1.0f : 0.0f;
       nanoem_read(buf, "opacity", &g_nanoemOpacity, 1, 0.0f, 1.0f);
       nanoem_read(buf, "cursorSensitivity", &g_nanoemSensitivity, 1, 0.2f, 3.0f);
       nanoem_read(buf, "buttonSize", &g_nanoemSize, 1, 0.5f, 2.0f);
@@ -929,15 +937,15 @@ extern "C" {
       nanoem_read(buf, "scrollSpeed", &g_nanoemScrollSpeed, 1, 0.05f, 5.0f);
       nanoem_read(buf, "gearX", &g_nanoemGearX, 1, 0.0f, 1.0f);
       nanoem_read(buf, "gearY", &g_nanoemGearY, 1, 0.0f, 1.0f);
-      nanoem_read(buf, "buttonX", g_nanoemBtnX, 18, 0.0f, 1.0f);
-      nanoem_read(buf, "buttonY", g_nanoemBtnY, 18, 0.0f, 1.0f);
-      nanoem_read(buf, "buttonScale", g_nanoemBtnScale, 18, 0.5f, 2.0f);
-      nanoem_read(buf, "buttonsVisible", vis, 18, 0.0f, 1.0f);
+      nanoem_read(buf, "buttonX", g_nanoemBtnX, 19, 0.0f, 1.0f);
+      nanoem_read(buf, "buttonY", g_nanoemBtnY, 19, 0.0f, 1.0f);
+      nanoem_read(buf, "buttonScale", g_nanoemBtnScale, 19, 0.5f, 2.0f);
+      nanoem_read(buf, "buttonsVisible", vis, 19, 0.0f, 1.0f);
       g_nanoemTapDrag = tapDrag > 0.5f;
       float vibrate = g_nanoemVibrate;
       nanoem_read(buf, "vibrate", &vibrate, 1, 0.0f, 1.0f);
       g_nanoemVibrate = vibrate > 0.5f;
-      for (int i = 0; i < 18; i++) g_nanoemBtnVis[i] = vis[i] > 0.5f;
+      for (int i = 0; i < 19; i++) g_nanoemBtnVis[i] = vis[i] > 0.5f;
       nanoem_log_line("LOAD", path);
   }
 }
@@ -2601,18 +2609,21 @@ with open("sapp/main.cc", "a") as f:
 extern "C" JNIEXPORT jint JNICALL Java_com_nanoem_app_NanoActivity_nativePoll(JNIEnv *, jclass)
 {
     int flags = 0;
-    if (__atomic_exchange_n(&g_nanoemKbRequest, 0, __ATOMIC_ACQ_REL)) flags |= 1;
+    const int request = __atomic_exchange_n(&g_nanoemKbRequest, 0, __ATOMIC_ACQ_REL);
+    if (request == 1) flags |= 1;
+    if (request == 2) flags |= 4;
     if (__atomic_exchange_n(&g_nanoemBuzz, 0, __ATOMIC_ACQ_REL)) flags |= 2;
     return flags;
 }
-extern "C" JNIEXPORT void JNICALL Java_com_nanoem_app_NanoActivity_nativeText(JNIEnv *env, jclass, jbyteArray data)
+extern "C" JNIEXPORT jboolean JNICALL Java_com_nanoem_app_NanoActivity_nativeText(JNIEnv *env, jclass, jbyteArray data)
 {
-    if (__atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) return JNI_FALSE;
     jsize size = env->GetArrayLength(data);
     if (size > 511) size = 511;
     env->GetByteArrayRegion(data, 0, size, reinterpret_cast<jbyte *>(g_nanoemText));
     g_nanoemText[size] = 0;
     __atomic_store_n(&g_nanoemTextReady, 1, __ATOMIC_RELEASE);
+    return JNI_TRUE;
 }
 """)
 print("OK: keyboard Android dan getar terpasang")
