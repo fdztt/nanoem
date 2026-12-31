@@ -318,6 +318,13 @@ jobs:
                   if (keys != null) keys.dismiss();
                   final View view = new View(this) {
                       private String composing = "";
+                      /* keyboard baru bisa dibuka setelah jendelanya mendapat fokus */
+                      @Override public void onWindowFocusChanged(boolean focused) {
+                          super.onWindowFocusChanged(focused);
+                          if (!focused) return;
+                          requestFocus();
+                          post(() -> ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(this, 0));
+                      }
                       private void replace(CharSequence text) {
                           for (int i = 0; i < composing.length(); i++) pending.append('\b');
                           pending.append(text);
@@ -357,7 +364,8 @@ jobs:
                   window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
                   window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_FULLSCREEN);
                   window.setGravity(Gravity.TOP | Gravity.LEFT);
-                  window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+                  window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                      | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
                   keys.show();
                   window.setLayout(1, 1);
                   view.requestFocus();
