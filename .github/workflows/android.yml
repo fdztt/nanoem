@@ -15,6 +15,15 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Kemas source asli (untuk dicek)
+        run: zip -qr source-nanoem.zip emapp/src emapp/include sapp
+
+      - name: Upload source asli
+        uses: actions/upload-artifact@v4
+        with:
+          name: source-nanoem
+          path: source-nanoem.zip
+
       - name: Install Ninja dan yaml-cpp (host)
         run: sudo apt-get update && sudo apt-get install -y ninja-build libyaml-cpp-dev
 
@@ -180,6 +189,7 @@ jobs:
 
               <application
                   android:label="NanoEM"
+                  android:icon="@mipmap/ic_launcher"
                   android:hasCode="false"
                   android:extractNativeLibs="true"
                   android:requestLegacyExternalStorage="true">
@@ -221,6 +231,22 @@ jobs:
                   <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
               </style>
           </resources>
+          EOF
+          # Ikon aplikasi (adaptive icon) dari android/icon_foreground.png
+          mkdir -p apk-build/res/mipmap-xxxhdpi apk-build/res/mipmap-anydpi-v26
+          cp android/icon_foreground.png apk-build/res/mipmap-xxxhdpi/ic_fg.png
+          cat > apk-build/res/values/colors.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="ic_bg">#FFFFFF</color>
+          </resources>
+          EOF
+          cat > apk-build/res/mipmap-anydpi-v26/ic_launcher.xml << 'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@mipmap/ic_fg" />
+          </adaptive-icon>
           EOF
           "$BUILD_TOOLS/aapt2" compile --dir apk-build/res -o apk-build/res.zip
 
