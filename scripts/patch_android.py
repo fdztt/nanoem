@@ -2627,3 +2627,54 @@ extern "C" JNIEXPORT jboolean JNICALL Java_com_nanoem_app_NanoActivity_nativeTex
 }
 """)
 print("OK: keyboard Android dan getar terpasang")
+
+
+# 19. Bayangan lantai: nama uniform di kode (_42/_37) tidak cocok dengan shader GLES3 (_30/_21),
+#     sehingga matriks dan warna bayangan tidak pernah terkirim ke GPU.
+for _bundle, _kind in (("Model", "model"), ("Accessory", "accessory")):
+    _path = "emapp/src/%sProgramBundle.cc" % _bundle
+    with open(_path, "r") as f:
+        _src = f.read()
+    _head = ('g_nanoem_%s_ground_shadow_vs_glsl_es3_data);\n'
+             '            }\n'
+             '            setupShader(') % _kind
+    _old = _head + '"_42", "_37", sd);'
+    assert _src.count(_old) == 1, "Target patch bayangan tidak cocok di " + _path
+    with open(_path, "w") as f:
+        f.write(_src.replace(_old, _head + '"_30", "_21", sd);'))
+print("OK: uniform shader bayangan lantai diperbaiki")
+
+
+# 20. Ekspor gambar/video gepeng: rasio kamera ikut area layar HP (gambar dipotong seukuran layout),
+#     bukan resolusi yang dipilih. Saat capture, pakai rasio gambar output.
+_replace_once("emapp/src/PerspectiveCamera.cc",
+    "    const Vector4 viewport(glm::max(m_project->logicalScaleUniformedViewportImageRect(), Vector4(1)));\n",
+    "#if defined(__ANDROID__)\n"
+    "    if (m_project->isViewportCaptured()) {\n"
+    "        const Vector2 size(glm::max(Vector2(m_project->logicalScaleUniformedViewportImageSize()), Vector2(1)));\n"
+    "        return size.x / size.y;\n"
+    "    }\n"
+    "#endif\n"
+    "    const Vector4 viewport(glm::max(m_project->logicalScaleUniformedViewportImageRect(), Vector4(1)));\n")
+# matriks kamera dihitung ulang setelah ukuran output berlaku (frame berikutnya)
+_replace_once(cap,
+    "    else if (state >= kConfigured && state < kReady && project->isViewportCaptured()) {\n",
+    "    else if (state >= kConfigured && state < kReady && project->isViewportCaptured()) {\n"
+    "#if defined(__ANDROID__)\n"
+    "        project->activeCamera()->update();\n"
+    "#endif\n")
+_replace_once(cap, '#include "emapp/IAudioPlayer.h"\n',
+    '#include "emapp/IAudioPlayer.h"\n#include "emapp/ICamera.h"\n')
+# pilihan format ekspor gambar: format standar Android saja
+_replace_once(cap,
+    '    availableExtensions.push_back("png");\n'
+    '    availableExtensions.push_back("bmp");\n'
+    '    availableExtensions.push_back("jpg");\n'
+    '    availableExtensions.push_back("tga");\n',
+    '    availableExtensions.push_back("png");\n'
+    '    availableExtensions.push_back("jpg");\n'
+    '#if !defined(__ANDROID__)\n'
+    '    availableExtensions.push_back("bmp");\n'
+    '    availableExtensions.push_back("tga");\n'
+    '#endif\n')
+print("OK: rasio ekspor dan format gambar diperbaiki")
