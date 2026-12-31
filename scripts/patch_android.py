@@ -3041,19 +3041,30 @@ _one(_main, "const int request = __atomic_exchange_n(&g_nanoemKbRequest",
      "    const int request = __atomic_exchange_n(&g_nanoemKbRequest")
 _s = _rd(_main)
 _wr(_main, 'extern "C" int g_nanoemExit;\n' + _s)
+# Exit dipicu HANYA saat ImGui::MenuItem "Exit" benar-benar diklik (return true).
+# Cara lama menyisipkan panggilan ke semua "case ...FileExit:", termasuk yang jalan saat menu baru dibuka.
+_exit_hook = r"""    static bool nanoemInside = false;
+    if (!nanoemInside) {
+        nanoemInside = true;
+        const bool clicked = MenuItem(label, shortcut, selected, enabled);
+        nanoemInside = false;
+        if (clicked && label && (strcmp(label, "Exit") == 0 || strncmp(label, "Exit##", 6) == 0
+                || strncmp(label, "\xE7\xB5\x82\xE4\xBA\x86", 6) == 0) && nanoem_request_exit)
+            nanoem_request_exit();
+        return clicked;
+    }
+"""
 _hits = 0
-for _p in glob.glob("emapp/src/**/*.cc", recursive=True) + glob.glob("sapp/src/**/*.cc", recursive=True):
+for _p in _widgets:
     _s = _rd(_p)
-    _new, _n = re.subn(r"(\n[ \t]*case [\w:]*kMenuItemTypeFileExit: *\{?\n)",
-                       r"\1#if defined(__ANDROID__)\n        nanoem_request_exit();\n#endif\n", _s)
-    if _n:
-        _i = _new.index("\nnamespace ")
-        _new = _new[:_i] + '\nextern "C" void nanoem_request_exit(void);\n' + _new[_i:]
-        _wr(_p, _new)
-        _hits += _n
+    _m = re.search(r"\nbool ImGui::MenuItem\(const char\* label, const char\* shortcut, bool selected, bool enabled\)\s*\{\n", _s)
+    if _m:
+        _s = (_s[:_m.start()] + '\nextern "C" void nanoem_request_exit(void) __attribute__((weak));'
+              + _s[_m.start():_m.end()] + _exit_hook + _s[_m.end():])
+        _wr(_p, _s)
+        _hits += 1
         print("OK: menu Exit di " + _p)
-if not _hits:
-    print("PERINGATAN: target menu Exit tidak ditemukan, Exit belum berfungsi")
+assert _hits, "ImGui::MenuItem tidak ditemukan, Exit tidak bisa dipasang"
 _wr(_main, _rd(_main) + 'extern "C" void nanoem_request_exit(void) { __atomic_store_n(&g_nanoemExit, 1, __ATOMIC_RELEASE); }\n')
 
 # 29. Ekspor video memakai From/To dari panel Play (sebelumnya selalu dari 0 sampai durasi project)
