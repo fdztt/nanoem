@@ -3,7 +3,7 @@ import glob
 import os
 
 hud_decl = r"""extern "C" {
-  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;
+  extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen, g_nanoemFormOpen;
   extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;
   extern float g_nanoemSize, g_nanoemGearSize, g_nanoemHoldDelay, g_nanoemScrollSpeed, g_nanoemGearRX, g_nanoemGearRY;
   extern float g_nanoemBtnX[18], g_nanoemBtnY[18], g_nanoemBtnScale[18], g_nanoemBtnRect[18][4], g_nanoemHit[48][4];
@@ -122,7 +122,7 @@ static inline Vector2SI32 vmCursorPos() {
     return vmLogical(g_nanoemCursorX * sapp_width(), g_nanoemCursorY * sapp_height());
 }
 static inline Vector2SI32 vmPointerPos() {
-    return g_nanoemTouchMode == 1 ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
+    return g_nanoemTouchMode == 1 && !g_nanoemFormOpen ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
 }
 static inline int dragIndex() {
     return (g_nanoemDragButton == 1) ? 1 : (g_nanoemDragButton == 2) ? 2 : 0;
@@ -376,6 +376,29 @@ static void viewportUp(sapp::MainWindow *window, const sapp_touchpoint &tp, bool
 static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
     const float fw = (float) event->framebuffer_width, fh = (float) event->framebuffer_height;
     if (fw <= 0 || fh <= 0) return;
+
+    if (g_nanoemFormOpen) { /* form/keyboard: satu jari, langsung ke titik yang disentuh */
+        const int mode = g_nanoemTouchMode;
+        g_nanoemTouchMode = 0;
+        g_vm.gesture = false;
+        for (int i = 0; i < event->num_touches; i++) {
+            const sapp_touchpoint &tp = event->touches[i];
+            if (!tp.changed) continue;
+            if (event->type == SAPP_EVENTTYPE_TOUCHES_BEGAN) {
+                if (!g_vm.viewportActive) {
+                    releaseView(window);
+                    viewportDown(window, tp);
+                    g_vm.longDone = true; /* jangan dianggap tekan lama */
+                }
+            }
+            else if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
+                if (event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) viewportMove(window, tp, fw, fh);
+                else viewportUp(window, tp, event->type == SAPP_EVENTTYPE_TOUCHES_ENDED);
+            }
+        }
+        g_nanoemTouchMode = mode;
+        return;
+    }
 
     if (g_vm.gesture && event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) {
         for (int i = 0; i < event->num_touches; i++) {
@@ -717,10 +740,11 @@ overlay = r"""{
 }
 """
 ui = ui.replace("ImGui::NewFrame();", "ImGui::GetStyle().TouchExtraPadding = ImVec2(6.0f, 6.0f);\n        ImGui::NewFrame();", 1)
-ui = ui.replace("ImGui::Render();", overlay + "ImGui::Render();", 1)
+ui = ui.replace("ImGui::Render();", "if (!g_nanoemFormOpen) {\n" + overlay + "}\n        ImGui::Render();", 1)
 
 globals_ = r"""
 extern "C" {
+  extern int g_nanoemFormOpen;
   extern int g_nanoemTouchMode, g_nanoemDragButton, g_nanoemGearOpen;
   extern float g_nanoemCursorX, g_nanoemCursorY, g_nanoemGearX, g_nanoemGearY, g_nanoemSensitivity, g_nanoemOpacity;
   extern float g_nanoemSize, g_nanoemGearSize, g_nanoemHoldDelay, g_nanoemScrollSpeed, g_nanoemGearRX, g_nanoemGearRY;
@@ -748,7 +772,7 @@ enum {
 #include <cstdlib>
 #include <android/log.h>
 extern "C" {
-  int g_nanoemTouchMode = 1, g_nanoemDragButton = 0, g_nanoemGearOpen = 0;
+  int g_nanoemTouchMode = 1, g_nanoemDragButton = 0, g_nanoemGearOpen = 0, g_nanoemFormOpen = 0;
   float g_nanoemCursorX = 0.5f, g_nanoemCursorY = 0.5f, g_nanoemGearX = 0.93f, g_nanoemGearY = 0.16f;
   float g_nanoemSensitivity = 1.2f, g_nanoemOpacity = 0.85f;
   float g_nanoemSize = 1.0f, g_nanoemGearSize = 1.0f, g_nanoemHoldDelay = 0.5f, g_nanoemScrollSpeed = 1.0f, g_nanoemGearRX = 0, g_nanoemGearRY = 0;
@@ -1493,18 +1517,17 @@ with open("emapp/src/CommonInclude.cc", "w") as f:
 print("OK: factory Unicode UTF-8 / UTF-16LE / CP932 terpasang")
 
 
-# 13. Dialog Simpan untuk Android: tanpa keyboard, nama file otomatis di /sdcard/NanoEM/Simpan
+# 13. Dialog Simpan untuk Android: form judul + keyboard layar, hasil di subfolder /sdcard/NanoEM
 with open("emapp/src/BaseApplicationService.cc", "r") as f:
     app = f.read()
 head = "BaseApplicationService::EventPublisher::publishQuerySaveFileDialogEvent("
 brace = app.index("\n{\n", app.index(head)) + 3
 save_hook = r"""#if defined(__ANDROID__)
     {
-        g_nanoemSaveExt[0] = 0;
+        g_nanoemSaveExts[0] = 0;
         for (StringList::const_iterator it = allowedExtensions.begin(); it != allowedExtensions.end(); ++it) {
-            if (g_nanoemSaveExt[0] == 0 || strcmp(it->c_str(), "nmm") == 0) {
-                snprintf(g_nanoemSaveExt, sizeof(g_nanoemSaveExt), "%s", it->c_str());
-            }
+            const size_t used = strlen(g_nanoemSaveExts);
+            snprintf(g_nanoemSaveExts + used, sizeof(g_nanoemSaveExts) - used, "%s,", it->c_str());
         }
         g_nanoemSaveType = static_cast<int>(value);
         return;
@@ -1513,37 +1536,238 @@ save_hook = r"""#if defined(__ANDROID__)
 """
 app = app[:brace] + save_hook + app[brace:]
 i = app.index("\nnamespace ")
-app = app[:i] + '\n#include <cstring>\nextern "C" { extern int g_nanoemSaveType; extern char g_nanoemSaveExt[32]; }\n' + app[i:]
+app = app[:i] + '\n#include <cstring>\nextern "C" { extern int g_nanoemSaveType; extern char g_nanoemSaveExts[128]; }\n' + app[i:]
 with open("emapp/src/BaseApplicationService.cc", "w") as f:
     f.write(app)
 
 with open(path, "r") as f:
     ui = f.read()
 saver = r"""
-        if (g_nanoemSaveType >= 0 && project) {
-            const int saveType = g_nanoemSaveType;
-            g_nanoemSaveType = -1;
-            ::mkdir("/sdcard/NanoEM/Simpan", 0775);
-            char savePath[256];
-            const time_t now = ::time(nullptr);
-            struct tm local;
-            ::localtime_r(&now, &local);
-            std::snprintf(savePath, sizeof(savePath), "/sdcard/NanoEM/Simpan/nanoem_%04d%02d%02d_%02d%02d%02d.%s",
-                local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec,
-                g_nanoemSaveExt);
-            if (std::strcmp(g_nanoemSaveExt, "mp4") == 0) {
-                ::mkdir("/sdcard/Download", 0775);
-                ::mkdir("/sdcard/Download/mmdvideo", 0775);
-                std::snprintf(savePath, sizeof(savePath), "/sdcard/Download/mmdvideo/nanoem_%04d%02d%02d_%02d%02d%02d.mp4",
-                    local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+        /* form judul (ekspor/simpan) dan form New Project, dengan keyboard di layar */
+        {
+            static int kind = 0; /* 0 tutup, 1 project baru, 2 simpan/ekspor */
+            static std::string field[3], projectName, author;
+            static int active = 0, saveType = -1, extIndex = 0, fpsIndex = 1, sizeIndex = 0, shift = 1, symbols = 0;
+            static bool fresh = false, overwriteAsked = false;
+            static std::vector<std::string> exts;
+            static const char *folder = "Project", *label = "Project";
+            static const int kSize[][2] = { {1280, 720}, {1920, 1080}, {720, 1280}, {1080, 1920}, {640, 360} };
+
+            const auto stamp = []() {
+                char text[32];
+                const time_t now = ::time(nullptr);
+                struct tm local;
+                ::localtime_r(&now, &local);
+                std::snprintf(text, sizeof(text), "%04d%02d%02d_%02d%02d%02d", local.tm_year + 1900,
+                    local.tm_mon + 1, local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec);
+                return std::string(text);
+            };
+            const auto clean = [](std::string name) {
+                for (char &c : name) if (std::strchr("/\\:*?\"<>|", c)) c = '_';
+                while (!name.empty() && (name.front() == ' ' || name.front() == '.')) name.erase(0, 1);
+                while (!name.empty() && name.back() == ' ') name.pop_back();
+                return name;
+            };
+
+            if (g_nanoemNewForm) {
+                g_nanoemNewForm = 0;
+                kind = 1; active = 0; shift = 1; symbols = 0; fresh = true;
+                field[0] = "Project_" + stamp(); field[1].clear(); field[2] = author;
             }
-            Error error;
-            const URI saveURI(URI::createFromFilePath(savePath));
-            const bool saved = project->fileManager()->saveAsFile(
-                saveURI, static_cast<IFileManager::DialogType>(saveType), project, error);
-            nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);
-            error.notify(project->eventPublisher());
-        }"""
+            if (g_nanoemSaveType >= 0 && project) {
+                saveType = g_nanoemSaveType;
+                g_nanoemSaveType = -1;
+                kind = 2; active = 0; shift = 1; symbols = 0; fresh = true; overwriteAsked = false;
+                exts.clear();
+                for (const char *p = g_nanoemSaveExts; *p; ) {
+                    const char *q = std::strchr(p, ',');
+                    if (!q) break;
+                    if (q > p) exts.push_back(std::string(p, q - p));
+                    p = q + 1;
+                }
+                const auto has = [&](const char *e) {
+                    for (size_t i = 0; i < exts.size(); i++) if (exts[i] == e) return (int) i;
+                    return -1;
+                };
+                const char *preferred = "";
+                switch (static_cast<int>(saveType)) {
+                case IFileManager::kDialogTypeSaveProjectFile:
+                    folder = "Project"; label = "Project"; preferred = "nmm"; break;
+                case IFileManager::kDialogTypeSaveModelFile:
+                    folder = "Model"; label = "Model"; preferred = "pmx"; break;
+                case IFileManager::kDialogTypeSaveCameraMotionFile:
+                    folder = "Motion Kamera"; label = "Kamera"; preferred = "vmd"; break;
+                case IFileManager::kDialogTypeSaveLightMotionFile:
+                    folder = "Motion Cahaya"; label = "Cahaya"; preferred = "vmd"; break;
+                case IFileManager::kDialogTypeSaveModelMotionFile:
+                    if (has("vpd") >= 0) { folder = "Pose"; label = "Pose"; preferred = "vpd"; }
+                    else { folder = "Motion Model"; label = "Motion"; preferred = "vmd"; }
+                    break;
+                default:
+                    if (has("mp4") >= 0 || has("avi") >= 0) { folder = "Video"; label = "Video"; preferred = "mp4"; }
+                    else { folder = "Gambar"; label = "Gambar"; preferred = "png"; }
+                    break;
+                }
+                if (exts.empty()) exts.push_back(preferred);
+                extIndex = has(preferred) >= 0 ? has(preferred) : 0;
+                std::string current(project->fileURI().absolutePathConstString());
+                if (!current.empty()) {
+                    current = current.substr(current.find_last_of('/') + 1);
+                    current = current.substr(0, current.find_last_of('.'));
+                }
+                else {
+                    current = projectName;
+                }
+                if (saveType == IFileManager::kDialogTypeSaveProjectFile) {
+                    field[0] = current.empty() ? "Project_" + stamp() : current;
+                }
+                else {
+                    field[0] = (current.empty() ? std::string() : current + "_") + label + "_" + stamp();
+                }
+            }
+
+            g_nanoemFormOpen = kind != 0;
+            if (kind != 0) {
+                const ImVec2 size = ImGui::GetIO().DisplaySize;
+                const float row = size.y * 0.072f;
+                ImGui::SetNextWindowPos(ImVec2(size.x * 0.08f, size.y * 0.02f), ImGuiCond_Always);
+                ImGui::SetNextWindowSize(ImVec2(size.x * 0.84f, size.y * 0.96f), ImGuiCond_Always);
+                ImGui::SetNextWindowFocus();
+                bool accept = false, cancel = false;
+                if (ImGui::Begin("##nanoemForm", nullptr,
+                        ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+                    const float width = ImGui::GetContentRegionAvail().x, gap = ImGui::GetStyle().ItemSpacing.x;
+                    if (ImGui::Button("Batal", ImVec2(width * 0.2f, row))) cancel = true;
+                    ImGui::SameLine();
+                    if (ImGui::Button(overwriteAsked ? "Timpa file lama" : (kind == 1 ? "Buat Project" : "Simpan"),
+                            ImVec2(width * 0.3f, row))) accept = true;
+                    ImGui::SameLine();
+                    if (kind == 1) ImGui::TextUnformatted("Project Baru");
+                    else ImGui::Text("NanoEM/%s%s", folder, overwriteAsked ? " - nama sudah ada" : "");
+
+                    static const char *const kNames[] = { "Nama", "Deskripsi", "Pembuat" };
+                    for (int i = 0; i < (kind == 1 ? 3 : 1); i++) {
+                        const std::string text = std::string(kind == 1 ? kNames[i] : "Judul") + ": " + field[i] +
+                            (active == i ? "_" : "") + "###field" + std::to_string(i);
+                        if (ImGui::Selectable(text.c_str(), active == i, 0, ImVec2(width, row * 0.8f))) {
+                            active = i; fresh = false; shift = field[i].empty() ? 1 : 0;
+                        }
+                    }
+                    if (kind == 1) {
+                        ImGui::TextUnformatted("FPS:");
+                        for (int i = 0; i < 2; i++) {
+                            ImGui::SameLine();
+                            if (ImGui::RadioButton(i ? "60" : "30", fpsIndex == i)) fpsIndex = i;
+                        }
+                        ImGui::TextUnformatted("Video:");
+                        for (int i = 0; i < 5; i++) {
+                            char text[32];
+                            std::snprintf(text, sizeof(text), "%dx%d", kSize[i][0], kSize[i][1]);
+                            ImGui::SameLine();
+                            if (ImGui::RadioButton(text, sizeIndex == i)) sizeIndex = i;
+                        }
+                    }
+                    else {
+                        ImGui::TextUnformatted("Format:");
+                        for (int i = 0; i < (int) exts.size(); i++) {
+                            ImGui::SameLine();
+                            if (ImGui::RadioButton(exts[i].c_str(), extIndex == i)) { extIndex = i; overwriteAsked = false; }
+                        }
+                    }
+
+                    static const char *const kLetters[] = { "1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm_-." };
+                    static const char *const kSymbols[] = { "1234567890", "!@#$%&()+=", ",.;:'\"?/*", "[]{}<>~^`|" };
+                    std::string &target = field[active];
+                    const float keyWidth = (width - gap * 9) / 10;
+                    for (int r = 0; r < 4; r++) {
+                        const char *keys = symbols ? kSymbols[r] : kLetters[r];
+                        for (int i = 0; keys[i]; i++) {
+                            char c = keys[i];
+                            if (shift && c >= 'a' && c <= 'z') c = char(c - 32);
+                            const char text[2] = { c, 0 };
+                            if (i > 0) ImGui::SameLine();
+                            ImGui::PushID(r * 16 + i);
+                            if (ImGui::Button(text, ImVec2(keyWidth, row))) {
+                                if (fresh) { target.clear(); fresh = false; } /* nama otomatis langsung diganti */
+                                if (target.size() < 80) target += c;
+                                shift = 0; overwriteAsked = false;
+                            }
+                            ImGui::PopID();
+                        }
+                    }
+                    if (ImGui::Button(shift ? "SHIFT *" : "Shift", ImVec2(width * 0.15f, row))) shift = !shift;
+                    ImGui::SameLine();
+                    if (ImGui::Button(symbols ? "ABC" : "?#+", ImVec2(width * 0.12f, row))) symbols = !symbols;
+                    ImGui::SameLine();
+                    if (ImGui::Button("Spasi", ImVec2(width * 0.35f, row))) { fresh = false; target += ' '; }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Hapus", ImVec2(width * 0.15f, row)) && !target.empty()) {
+                        fresh = false; overwriteAsked = false;
+                        target.pop_back();
+                    }
+                    ImGui::SameLine();
+                    if (ImGui::Button("Kosongkan", ImVec2(width * 0.17f, row))) { fresh = false; target.clear(); }
+                }
+                ImGui::End();
+
+                if (cancel) {
+                    if (kind == 2 && saveType == IFileManager::kDialogTypeUserCallback && project) {
+                        project->fileManager()->resetTransientQueryFileDialogCallback();
+                    }
+                    g_nanoemNewAfterSave = 0;
+                    kind = 0;
+                }
+                else if (accept) {
+                    ::mkdir("/sdcard/NanoEM", 0775);
+                    std::string name = clean(field[0]);
+                    if (name.empty()) name = std::string(kind == 1 ? "Project" : label) + "_" + stamp();
+                    if (kind == 1) {
+                        projectName = name;
+                        author = field[2];
+                        ::mkdir("/sdcard/NanoEM/Project", 0775);
+                        const std::string info = "/sdcard/NanoEM/Project/" + name + ".txt";
+                        if (FILE *fp = std::fopen(info.c_str(), "w")) {
+                            std::fprintf(fp, "Nama: %s\nDeskripsi: %s\nPembuat: %s\nFPS: %d\nVideo: %dx%d\nDibuat: %s\n",
+                                name.c_str(), field[1].c_str(), field[2].c_str(), fpsIndex ? 60 : 30,
+                                kSize[sizeIndex][0], kSize[sizeIndex][1], stamp().c_str());
+                            std::fclose(fp);
+                        }
+                        g_nanoemNewFps = fpsIndex ? 60 : 30;
+                        g_nanoemNewW = kSize[sizeIndex][0];
+                        g_nanoemNewH = kSize[sizeIndex][1];
+                        g_nanoemNewApply = 1;
+                        kind = 0;
+                        nanoem_send_new_project();
+                    }
+                    else if (project) {
+                        const std::string directory = std::string("/sdcard/NanoEM/") + folder;
+                        ::mkdir(directory.c_str(), 0775);
+                        const std::string target = directory + "/" + name + "." + exts[extIndex];
+                        const char *savePath = target.c_str();
+                        if (::access(savePath, F_OK) == 0 && !overwriteAsked) {
+                            overwriteAsked = true;
+                        }
+                        else {
+                            Error error;
+                            const URI saveURI(URI::createFromFilePath(savePath));
+                            const bool saved = project->fileManager()->saveAsFile(
+                                saveURI, static_cast<IFileManager::DialogType>(saveType), project, error);
+                            nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);
+                            error.notify(project->eventPublisher());
+                            kind = 0;
+                            if (saveType == IFileManager::kDialogTypeSaveProjectFile) {
+                                projectName = name;
+                                if (g_nanoemNewAfterSave) {
+                                    g_nanoemNewAfterSave = 0;
+                                    if (saved) g_nanoemNewForm = 1; /* lanjut ke form project baru */
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+"""
 actions = r"""
         if (g_nanoemAction >= 0 && project) {
             const int action = g_nanoemAction;
@@ -1567,10 +1791,59 @@ anchor = loader
 assert anchor in ui, "Target penyimpanan tidak ditemukan!"
 ui = ui.replace(anchor, anchor + saver + actions, 1)
 i = ui.index("\nnamespace ")
-ui = ui[:i] + '\n#include <ctime>\nextern "C" { int g_nanoemSaveType = -1; char g_nanoemSaveExt[32]; }\n' + ui[i:]
+ui = ui[:i] + '\n#include <ctime>\n#include <string>\n#include <vector>\nextern "C" { int g_nanoemSaveType = -1; char g_nanoemSaveExts[128];\n  extern int g_nanoemNewForm, g_nanoemNewAfterSave, g_nanoemNewApply, g_nanoemNewFps, g_nanoemNewW, g_nanoemNewH;\n  void nanoem_send_new_project(void); }\n' + ui[i:]
 with open(path, "w") as f:
     f.write(ui)
 print("OK: dialog Simpan Android terpasang")
+
+
+# 13b. New Project: tampilkan form dulu, project baru dibuat setelah tombol "Buat Project"
+menu = "emapp/src/internal/ImGuiApplicationMenuBuilder.cc"
+with open(menu, "r") as f:
+    mb = f.read()
+import re
+mb, found = re.subn(r"\n( +)(self->m_client|client)->sendNewProjectMessage\(\);\n",
+    lambda m: "\n#if defined(__ANDROID__)\n%snanoem_request_new_project(%s);\n#else\n%s%s->sendNewProjectMessage();\n#endif\n"
+        % (m.group(1), m.group(2), m.group(1), m.group(2)), mb)
+# handleCompleteSavingFile ikut diganti: total 3 pemanggil
+assert found == 3, "Jumlah sendNewProjectMessage tidak sesuai: %d" % found
+listener = "        self->m_client->addCompleteSavingFileEventListener(handleCompleteSavingFile, self, true);\n"
+assert listener in mb, "Target listener simpan tidak ditemukan!"
+mb = mb.replace(listener, "#if defined(__ANDROID__)\n        nanoem_new_after_save(self->m_client);\n#else\n" + listener + "#endif\n", 1)
+assert "namespace internal {\n" in mb
+mb = mb.replace("namespace internal {\n", r"""namespace internal {
+
+#if defined(__ANDROID__)
+static BaseApplicationClient *g_nanoemClient = nullptr;
+extern "C" {
+int g_nanoemNewForm = 0, g_nanoemNewAfterSave = 0, g_nanoemNewApply = 0;
+int g_nanoemNewFps = 60, g_nanoemNewW = 1280, g_nanoemNewH = 720;
+void nanoem_send_new_project(void) { if (g_nanoemClient) g_nanoemClient->sendNewProjectMessage(); }
+}
+static void nanoem_request_new_project(BaseApplicationClient *client) { g_nanoemClient = client; g_nanoemNewForm = 1; }
+static void nanoem_new_after_save(BaseApplicationClient *client) { g_nanoemClient = client; g_nanoemNewAfterSave = 1; }
+#endif
+""", 1)
+with open(menu, "w") as f:
+    f.write(mb)
+
+with open("emapp/src/BaseApplicationService.cc", "r") as f:
+    app = f.read()
+old = "    if (Project *project = m_stateController->currentProject()) {\n        int language = project->castLanguage();\n"
+assert old in app, "Target handleNewProject tidak ditemukan!"
+app = app.replace(old, old + r"""#if defined(__ANDROID__)
+        if (g_nanoemNewApply) {
+            g_nanoemNewApply = 0;
+            project->setPreferredMotionFPS(static_cast<nanoem_u32_t>(g_nanoemNewFps), false);
+            project->setViewportImageSize(Vector2UI16(g_nanoemNewW, g_nanoemNewH));
+        }
+#endif
+""", 1)
+i = app.index("\nnamespace ")
+app = app[:i] + '\nextern "C" { extern int g_nanoemNewApply, g_nanoemNewFps, g_nanoemNewW, g_nanoemNewH; }\n' + app[i:]
+with open("emapp/src/BaseApplicationService.cc", "w") as f:
+    f.write(app)
+print("OK: form New Project terpasang")
 
 
 # 14. Ekspor video MP4 di Android
