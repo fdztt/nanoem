@@ -2582,8 +2582,7 @@ _sub("emapp/src/Project.cc",
     "    return viewportImageSizeF * viewportLayoutBaseRatio;\n",
     "#if defined(__ANDROID__)\n"
     "    (void) viewportLayoutBaseRatio;\n"
-    "    return viewportImageSizeF * glm::min(viewportLayoutSize.x / viewportImageSizeF.x,\n"
-    "                                    viewportLayoutSize.y / viewportImageSizeF.y);\n"
+    "    return Vector2(viewportLayoutSize);\n"
     "#else\n"
     "    return viewportImageSizeF * viewportLayoutBaseRatio;\n"
     "#endif\n")
@@ -2666,3 +2665,176 @@ _replace_once(cap,
     '    availableExtensions.push_back("tga");\n'
     '#endif\n')
 print("OK: rasio ekspor dan format gambar diperbaiki")
+
+
+# 21. Sinkronisasi audio: seek/pause memindahkan posisi suara, animasi menunggu audio benar-benar
+#     berbunyi, dan selisih dikoreksi sedikit demi sedikit (tanpa lompat).
+ap = "sapp/src/ApplicationService.cc"
+with open(ap) as f:
+    src = f.read()
+
+def _between(src, start, end, new):
+    i = src.index(start)
+    j = src.index(end, i)
+    return src[:i] + new + src[j:]
+
+src = _between(src, "    void\n    update() NANOEM_DECL_OVERRIDE\n", "    void\n    internalSetVolumeGain(", '''    void
+    update() NANOEM_DECL_OVERRIDE
+    {
+        const nanoem_u32_t rate = m_currentRational.m_denominator;
+        nanoem_u64_t next = static_cast<nanoem_u64_t>(position() * rate + 0.5);
+        if (m_running && next < m_currentRational.m_numerator) {
+            next = m_currentRational.m_numerator;
+        }
+        m_lastRational = m_currentRational;
+        m_currentRational.m_numerator = next;
+    }
+    void
+    seek(const Rational &value) NANOEM_DECL_OVERRIDE
+    {
+        halt();
+        m_base = value.m_denominator > 0 ? value.m_numerator / static_cast<double>(value.m_denominator) : 0;
+        m_offset = byteOffset(m_base);
+        m_finished = false;
+    }
+''')
+
+src = _between(src, "    void\n    internalTransitStateStarted(", "    void\n    startAudioPlayer()\n", '''    void
+    internalTransitStateStarted(Error & /* error */) NANOEM_DECL_OVERRIDE
+    {
+        begin();
+    }
+    void
+    internalTransitStatePaused(Error & /* error */) NANOEM_DECL_OVERRIDE
+    {
+        if (m_running) {
+            m_base = position();
+            halt();
+        }
+    }
+    void
+    internalTransitStateResumed(Error & /* error */) NANOEM_DECL_OVERRIDE
+    {
+        begin();
+    }
+    void
+    internalTransitStateStopped(Error & /* error */) NANOEM_DECL_OVERRIDE
+    {
+        halt();
+        m_base = 0;
+        m_offset = 0;
+    }
+
+    static double
+    now()
+    {
+        return stm_sec(stm_now());
+    }
+    uint64_t
+    byteOffset(double seconds) const
+    {
+        const Format &format = m_description.m_formatData;
+        const uint64_t packet = format.m_bytesPerPacket;
+        return packet > 0 ? static_cast<uint64_t>(seconds * format.m_sampleRate) * packet : 0;
+    }
+    void
+    begin()
+    {
+        halt();
+        m_offset = byteOffset(m_base);
+        m_callbackTicks = 0;
+        m_anchor = 0;
+        startAudioPlayer();
+        m_startTime = now();
+        m_running = true;
+    }
+    void
+    halt()
+    {
+        if (m_running) {
+            saudio_shutdown();
+            m_running = false;
+        }
+    }
+    double
+    position()
+    {
+        if (!m_running) {
+            return m_base;
+        }
+        const double current = now();
+        const uint64_t ticks = m_callbackTicks;
+        if (m_linearPCMSamples.empty() || !saudio_isvalid()) {
+            return m_base + (current - m_startTime);
+        }
+        const Format &format = m_description.m_formatData;
+        const double latency = saudio_buffer_frames() / static_cast<double>(format.m_sampleRate);
+        if (ticks == 0) {
+            /* tunggu audio mulai; kalau tidak pernah mulai, pakai jam biasa */
+            return current - m_startTime < 0.5 ? m_base : m_base + (current - m_startTime - 0.5);
+        }
+        if (m_anchor == 0) {
+            m_anchor = stm_sec(ticks) + latency;
+        }
+        const double result = m_base + glm::max(current - m_anchor, 0.0);
+        const double heard =
+            m_callbackBytes / static_cast<double>(format.m_bytesPerSecond) + (current - stm_sec(ticks)) - latency;
+        const double drift = heard - result;
+        if (current > m_anchor && glm::abs(drift) > 0.02) {
+            m_anchor -= drift * 0.05;
+        }
+        return result;
+    }
+
+''')
+
+old = "                if (offset + numBytes <= self->m_linearPCMSamples.size()) {\n"
+assert src.count(old) == 1
+src = src.replace(old, "                memset(buffer, 0, sizeof(*buffer) * numSamples);\n" + old +
+    "                    self->m_callbackBytes = offset;\n                    self->m_callbackTicks = stm_now();\n")
+old = "    Clock m_clock;\n    std::atomic<uint64_t> m_offset;\n"
+assert src.count(old) == 1
+src = src.replace(old, '''    double m_base = 0, m_anchor = 0, m_startTime = 0;
+    bool m_running = false;
+    std::atomic<uint64_t> m_callbackBytes{ 0 }, m_callbackTicks{ 0 };
+    std::atomic<uint64_t> m_offset;
+''')
+old = "        m_offset = 0;\n        return !error.hasReason();\n"
+assert src.count(old) == 1
+src = src.replace(old, "        m_offset = 0;\n        m_base = 0;\n        return !error.hasReason();\n")
+with open(ap, "w") as f:
+    f.write(src)
+print("OK: sinkronisasi audio diperbaiki")
+
+# 22. Kolom From/To panel Play: angka ketikan/geseran disimpan sementara sampai kolom dilepas,
+#     supaya tidak kembali ke nilai lama saat klik di luar atau Tab.
+_iw = "emapp/src/internal/ImGuiWindow.cc"
+for _id, _field in (("start", "m_from"), ("end", "m_to")):
+    _head = '    if (handleDragScalarN("##play.%s.value", kFrameIndexDataType, &segment.%s,' % (_id, _field)
+    with open(_iw) as f:
+        _src = f.read()
+    assert _src.count(_head) == 1, "Target kolom From/To tidak cocok: " + _id
+    _i = _src.index(_head)
+    _tail = "        ImGui::IsItemDeactivatedAfterEdit()) {\n        project->setPlayingSegment(segment);\n    }\n"
+    _j = _src.index(_tail, _i) + len(_tail)
+    _call = _src[_i:_j - len(_tail)].rstrip()
+    assert _call.endswith("&&"), "Format kolom From/To berubah"
+    _call = _call[:-2].rstrip().replace("    if (", "", 1)
+    _new = (
+        "    static nanoem_frame_index_t s_%(id)sValue = 0;\n"
+        "    static bool s_%(id)sEdited = false;\n"
+        "    if (s_%(id)sEdited) {\n"
+        "        segment.%(field)s = s_%(id)sValue;\n"
+        "    }\n"
+        "    if (%(call)s) {\n"
+        "        s_%(id)sValue = segment.%(field)s;\n"
+        "        s_%(id)sEdited = true;\n"
+        "    }\n"
+        "    if (s_%(id)sEdited && !ImGui::IsItemActive()) {\n"
+        "        project->setPlayingSegment(segment);\n"
+        "        s_%(id)sEdited = false;\n"
+        "    }\n"
+    ) % {"id": _id, "field": _field, "call": _call}
+    with open(_iw, "w") as f:
+        f.write(_src[:_i] + _new + _src[_j:])
+print("OK: kolom From/To diperbaiki")
