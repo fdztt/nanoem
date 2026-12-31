@@ -255,12 +255,18 @@ jobs:
           public class NanoActivity extends NativeActivity {
               static { System.loadLibrary("nanoem"); }
               static native int nativePoll();
+              static native int nativeFieldSeq();
+              static native byte[] nativeField();
               static native boolean nativeText(byte[] utf8);
               private final Handler handler = new Handler(Looper.getMainLooper());
               private final Runnable poll = new Runnable() {
                   public void run() {
                       int flags = nativePoll();
-                      if ((flags & 5) != 0) showKeys();
+                      if ((flags & 8) != 0) { exiting = true; finishAndRemoveTask(); return; }
+                      int seq = nativeFieldSeq();
+                      if (seq < 0) hideBar();
+                      else if ((flags & 5) != 0 || (bar != null && bar.getVisibility() == View.VISIBLE && seq != barSeq)) showBar(seq);
+                      if (seq < 0 && (flags & 5) != 0) showKeys();
                       flush();
                       if ((flags & 2) != 0) {
                           Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
@@ -273,8 +279,52 @@ jobs:
               @Override protected void onPause() { handler.removeCallbacks(poll); super.onPause(); }
 
               private final StringBuilder pending = new StringBuilder();
+              private boolean exiting, filling;
+              private android.widget.EditText bar;
+              private int barSeq = -1;
+              private String barText;
+
+              @Override protected void onDestroy() {
+                  super.onDestroy();
+                  if (exiting) android.os.Process.killProcess(android.os.Process.myPid());
+              }
+
+              private void showBar(int seq) {
+                  if (bar == null) {
+                      bar = new android.widget.EditText(this);
+                      bar.setSingleLine(true);
+                      bar.setTextColor(0xffffffff);
+                      bar.setBackgroundColor(0xff303030);
+                      bar.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+                      bar.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(60) });
+                      bar.addTextChangedListener(new android.text.TextWatcher() {
+                          public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+                          public void onTextChanged(CharSequence s, int a, int b, int c) {}
+                          public void afterTextChanged(android.text.Editable e) { if (!filling) barText = "\u0001" + e; }
+                      });
+                      bar.setOnEditorActionListener((v, action, event) -> { hideBar(); return true; });
+                      addContentView(bar, new android.widget.FrameLayout.LayoutParams(-1, -2, android.view.Gravity.TOP));
+                  }
+                  if (seq != barSeq || bar.getVisibility() != View.VISIBLE) {
+                      barSeq = seq;
+                      filling = true;
+                      bar.setText(new String(nativeField(), java.nio.charset.StandardCharsets.UTF_8));
+                      bar.setSelection(bar.length());
+                      filling = false;
+                  }
+                  bar.setVisibility(View.VISIBLE);
+                  bar.requestFocus();
+                  ime().showSoftInput(bar, 0);
+              }
+
+              private void hideBar() {
+                  if (bar == null || bar.getVisibility() != View.VISIBLE) return;
+                  ime().hideSoftInputFromWindow(bar.getWindowToken(), 0);
+                  bar.setVisibility(View.GONE);
+              }
 
               private void flush() {
+                  if (barText != null && nativeText(barText.getBytes(java.nio.charset.StandardCharsets.UTF_8))) barText = null;
                   if (pending.length() == 0) return;
                   int n = Math.min(pending.length(), 160);
                   if (Character.isHighSurrogate(pending.charAt(n - 1)) && n > 1) n--;
