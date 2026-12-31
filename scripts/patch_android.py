@@ -127,7 +127,7 @@ static inline Vector2SI32 vmCursorPos() {
     return vmLogical(g_nanoemCursorX * sapp_width(), g_nanoemCursorY * sapp_height());
 }
 static inline Vector2SI32 vmPointerPos() {
-    return g_nanoemTouchMode == 1 && !g_nanoemFormOpen ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
+    return g_nanoemTouchMode == 1 ? vmCursorPos() : vmLogical(g_vm.lastX, g_vm.lastY);
 }
 static inline int dragIndex() {
     return (g_nanoemDragButton == 1) ? 1 : (g_nanoemDragButton == 2) ? 2 : 0;
@@ -320,7 +320,7 @@ static void onButtonDown(sapp::MainWindow *window, int btn, int pid) {
     case BTN_HIDE: g_nanoemHudHidden = !g_nanoemHudHidden; break;
     case BTN_ESC:  window->handleKeyDown(SAPP_KEYCODE_ESCAPE); break;
     case BTN_KB:    g_nanoemKbRequest = 2; break;
-    default: g_nanoemAction = btn; break;
+    default: if (!g_nanoemFormOpen) g_nanoemAction = btn; break; /* aksi project ditahan selama form terbuka */
     }
 }
 
@@ -403,29 +403,6 @@ static void viewportUp(sapp::MainWindow *window, const sapp_touchpoint &tp, bool
 static void vmTouch(sapp::MainWindow *window, const sapp_event *event) {
     const float fw = (float) event->framebuffer_width, fh = (float) event->framebuffer_height;
     if (fw <= 0 || fh <= 0) return;
-
-    if (g_nanoemFormOpen) { /* form/keyboard: satu jari, langsung ke titik yang disentuh */
-        const int mode = g_nanoemTouchMode;
-        g_nanoemTouchMode = 0;
-        g_vm.gesture = false;
-        for (int i = 0; i < event->num_touches; i++) {
-            const sapp_touchpoint &tp = event->touches[i];
-            if (!tp.changed) continue;
-            if (event->type == SAPP_EVENTTYPE_TOUCHES_BEGAN) {
-                if (!g_vm.viewportActive) {
-                    releaseView(window);
-                    viewportDown(window, tp);
-                    g_vm.longDone = true; /* jangan dianggap tekan lama */
-                }
-            }
-            else if (g_vm.viewportActive && tp.identifier == g_vm.viewportId) {
-                if (event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) viewportMove(window, tp, fw, fh);
-                else viewportUp(window, tp, event->type == SAPP_EVENTTYPE_TOUCHES_ENDED);
-            }
-        }
-        g_nanoemTouchMode = mode;
-        return;
-    }
 
     if (g_vm.gesture && event->type == SAPP_EVENTTYPE_TOUCHES_MOVED) {
         for (int i = 0; i < event->num_touches; i++) {
@@ -772,7 +749,7 @@ overlay = r"""{
 }
 """
 ui = ui.replace("ImGui::NewFrame();", "ImGui::GetStyle().TouchExtraPadding = ImVec2(6.0f, 6.0f);\n        ImGui::NewFrame();", 1)
-ui = ui.replace("ImGui::Render();", "if (!g_nanoemFormOpen) {\n" + overlay + "}\n        ImGui::Render();", 1)
+ui = ui.replace("ImGui::Render();", overlay + "\n        ImGui::Render();", 1)
 
 globals_ = r"""
 extern "C" {
@@ -1716,10 +1693,21 @@ form = r"""
                         }
                     }
 
-                    if (ImGui::Button("Keyboard", ImVec2(width * 0.3f, row))) g_nanoemKbRequest = 1;
                     if (__atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) {
-                        field[active] = std::string(g_nanoemText).substr(0, 200);
-                        fresh = false; overwriteAsked = false;
+                        std::string &value = field[active];
+                        for (const char *s = g_nanoemText; *s; s++) {
+                            if (*s == '\n') continue;
+                            if (*s == '\b') { /* hapus satu karakter UTF-8 utuh */
+                                while (!value.empty() && (value.back() & 0xC0) == 0x80) value.pop_back();
+                                if (!value.empty()) value.pop_back();
+                            }
+                            else {
+                                if (fresh) value.clear(); /* ketikan pertama mengganti nama bawaan */
+                                if (value.size() < 200 || (*s & 0xC0) == 0x80) value.push_back(*s);
+                            }
+                            fresh = false;
+                        }
+                        overwriteAsked = false;
                         __atomic_store_n(&g_nanoemTextReady, 0, __ATOMIC_RELEASE);
                     }
                 }
