@@ -1542,7 +1542,7 @@ with open("emapp/src/BaseApplicationService.cc", "w") as f:
 
 with open(path, "r") as f:
     ui = f.read()
-saver = r"""
+form = r"""
         /* form judul (ekspor/simpan) dan form New Project, dengan keyboard di layar */
         {
             static int kind = 0; /* 0 tutup, 1 project baru, 2 simpan/ekspor */
@@ -1737,7 +1737,7 @@ saver = r"""
                         g_nanoemNewH = kSize[sizeIndex][1];
                         g_nanoemNewApply = 1;
                         kind = 0;
-                        nanoem_send_new_project();
+                        s_formNew = true;
                     }
                     else if (project) {
                         const std::string directory = std::string("/sdcard/NanoEM/") + folder;
@@ -1748,26 +1748,37 @@ saver = r"""
                             overwriteAsked = true;
                         }
                         else {
-                            Error error;
-                            const URI saveURI(URI::createFromFilePath(savePath));
-                            const bool saved = project->fileManager()->saveAsFile(
-                                saveURI, static_cast<IFileManager::DialogType>(saveType), project, error);
-                            nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);
-                            error.notify(project->eventPublisher());
+                            s_formSavePath = savePath;
+                            s_formSaveType = saveType;
+                            if (saveType == IFileManager::kDialogTypeSaveProjectFile) projectName = name;
                             kind = 0;
-                            if (saveType == IFileManager::kDialogTypeSaveProjectFile) {
-                                projectName = name;
-                                if (g_nanoemNewAfterSave) {
-                                    g_nanoemNewAfterSave = 0;
-                                    if (saved) g_nanoemNewForm = 1; /* lanjut ke form project baru */
-                                }
-                            }
                         }
                     }
                 }
             }
         }
 """
+saver = r"""
+        if (s_formSaveType >= 0 && project) {
+            const int saveType = s_formSaveType;
+            s_formSaveType = -1;
+            const char *savePath = s_formSavePath.c_str();
+            Error error;
+            const URI saveURI(URI::createFromFilePath(savePath));
+            const bool saved = project->fileManager()->saveAsFile(
+                saveURI, static_cast<IFileManager::DialogType>(saveType), project, error);
+            nanoem_log_line(saved ? "SAVE_OK" : "SAVE_ERR", savePath);
+            error.notify(project->eventPublisher());
+            if (saveType == IFileManager::kDialogTypeSaveProjectFile && g_nanoemNewAfterSave) {
+                g_nanoemNewAfterSave = 0;
+                if (saved) g_nanoemNewForm = 1; /* lanjut ke form project baru */
+            }
+        }"""
+newproject = r"""
+        if (s_formNew) { /* paling akhir: project lama boleh diganti setelah ini */
+            s_formNew = false;
+            nanoem_send_new_project();
+        }"""
 actions = r"""
         if (g_nanoemAction >= 0 && project) {
             const int action = g_nanoemAction;
@@ -1789,9 +1800,12 @@ actions = r"""
         }"""
 anchor = loader
 assert anchor in ui, "Target penyimpanan tidak ditemukan!"
-ui = ui.replace(anchor, anchor + saver + actions, 1)
+ui = ui.replace(anchor, anchor + saver + actions + newproject, 1)
+# form harus digambar DI DALAM frame ImGui (antara NewFrame dan Render)
+i = ui.index("ImGui::Render();", ui.index("pickedType = -1;"))
+ui = ui[:i] + "{\n" + form + "}\n        " + ui[i:]
 i = ui.index("\nnamespace ")
-ui = ui[:i] + '\n#include <ctime>\n#include <string>\n#include <vector>\nextern "C" { int g_nanoemSaveType = -1; char g_nanoemSaveExts[128];\n  extern int g_nanoemNewForm, g_nanoemNewAfterSave, g_nanoemNewApply, g_nanoemNewFps, g_nanoemNewW, g_nanoemNewH;\n  void nanoem_send_new_project(void); }\n' + ui[i:]
+ui = ui[:i] + '\n#include <ctime>\n#include <string>\n#include <vector>\nextern "C" { int g_nanoemSaveType = -1; char g_nanoemSaveExts[128];\n  extern int g_nanoemNewForm, g_nanoemNewAfterSave, g_nanoemNewApply, g_nanoemNewFps, g_nanoemNewW, g_nanoemNewH;\n  void nanoem_send_new_project(void); }\nstatic std::string s_formSavePath; static int s_formSaveType = -1; static bool s_formNew = false;\n' + ui[i:]
 with open(path, "w") as f:
     f.write(ui)
 print("OK: dialog Simpan Android terpasang")
