@@ -241,21 +241,28 @@ jobs:
           package com.nanoem.app;
 
           import android.app.AlertDialog;
+          import android.app.Dialog;
+          import android.text.InputType;
           import android.app.NativeActivity;
           import android.os.*;
           import android.view.*;
           import android.view.inputmethod.EditorInfo;
+          import android.view.inputmethod.BaseInputConnection;
+          import android.view.inputmethod.InputConnection;
+          import android.view.inputmethod.InputMethodManager;
           import android.widget.EditText;
 
           public class NanoActivity extends NativeActivity {
               static { System.loadLibrary("nanoem"); }
               static native int nativePoll();
-              static native void nativeText(byte[] utf8);
+              static native boolean nativeText(byte[] utf8);
               private final Handler handler = new Handler(Looper.getMainLooper());
               private AlertDialog dialog;
               private final Runnable poll = new Runnable() {
                   public void run() {
                       int flags = nativePoll();
+                      if ((flags & 4) != 0) showKeysOnly();
+                      flush();
                       if ((flags & 1) != 0) showKeyboard();
                       if ((flags & 2) != 0) {
                           Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
@@ -285,8 +292,76 @@ jobs:
                   dialog.show();
                   edit.requestFocus();
               }
-              private void send(EditText edit) {
-                  nativeText(edit.getText().toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+              private void send(EditText edit) { pending.append(edit.getText()); }
+
+              private final StringBuilder pending = new StringBuilder();
+              private Dialog keys;
+
+              private void flush() {
+                  if (pending.length() == 0) return;
+                  int n = Math.min(pending.length(), 160);
+                  if (Character.isHighSurrogate(pending.charAt(n - 1)) && n > 1) n--;
+                  if (nativeText(pending.substring(0, n).getBytes(java.nio.charset.StandardCharsets.UTF_8))) pending.delete(0, n);
+              }
+
+              private boolean typeKey(KeyEvent event) {
+                  int code = event.getKeyCode();
+                  if (code == KeyEvent.KEYCODE_DEL) pending.append('\b');
+                  else if (code == KeyEvent.KEYCODE_ENTER) pending.append('\n');
+                  else if (event.getUnicodeChar() != 0) pending.appendCodePoint(event.getUnicodeChar());
+                  else return false;
+                  return true;
+              }
+
+              /* keyboard Android saja: penerima ketikan 1x1 piksel tanpa kotak teks */
+              private void showKeysOnly() {
+                  if (keys != null) keys.dismiss();
+                  final View view = new View(this) {
+                      private String composing = "";
+                      private void replace(CharSequence text) {
+                          for (int i = 0; i < composing.length(); i++) pending.append('\b');
+                          pending.append(text);
+                      }
+                      @Override public boolean onCheckIsTextEditor() { return true; }
+                      @Override public boolean onKeyDown(int code, KeyEvent e) { return typeKey(e) || super.onKeyDown(code, e); }
+                      @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+                          info.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+                              | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                          info.imeOptions = EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+                              | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+                          return new BaseInputConnection(this, false) {
+                              @Override public boolean commitText(CharSequence t, int c) { replace(t); composing = ""; return true; }
+                              @Override public boolean setComposingText(CharSequence t, int c) { replace(t); composing = t.toString(); return true; }
+                              @Override public boolean finishComposingText() { composing = ""; return true; }
+                              @Override public boolean deleteSurroundingText(int before, int after) {
+                                  for (int i = 0; i < before; i++) pending.append('\b');
+                                  return true;
+                              }
+                              @Override public boolean sendKeyEvent(KeyEvent e) {
+                                  if (e.getAction() == KeyEvent.ACTION_DOWN) typeKey(e);
+                                  return true;
+                              }
+                              @Override public boolean performEditorAction(int action) {
+                                  pending.append('\n');
+                                  keys.dismiss();
+                                  return true;
+                              }
+                          };
+                      }
+                  };
+                  view.setFocusable(true);
+                  view.setFocusableInTouchMode(true);
+                  keys = new Dialog(this, android.R.style.Theme_Translucent_NoTitleBar);
+                  keys.setContentView(view);
+                  Window window = keys.getWindow();
+                  window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+                  window.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL | WindowManager.LayoutParams.FLAG_FULLSCREEN);
+                  window.setGravity(Gravity.TOP | Gravity.LEFT);
+                  window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+                  keys.show();
+                  window.setLayout(1, 1);
+                  view.requestFocus();
+                  view.postDelayed(() -> ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(view, 0), 150);
               }
           }
           EOF
