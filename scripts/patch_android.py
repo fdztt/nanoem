@@ -2838,3 +2838,246 @@ for _id, _field in (("start", "m_from"), ("end", "m_to")):
     with open(_iw, "w") as f:
         f.write(_src[:_i] + _new + _src[_j:])
 print("OK: kolom From/To diperbaiki")
+
+
+# ===== 23-28: jejak crash, FPS physics, teks keyboard, kolom angka, UI bolong, Exit =====
+import re
+
+def _rd(p):
+    with open(p, encoding="utf-8", errors="surrogateescape") as f:
+        return f.read()
+
+def _wr(p, s):
+    with open(p, "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(s)
+
+def _one(p, old, new):
+    s = _rd(p)
+    assert s.count(old) == 1, "Target tidak cocok di " + p + ": " + old
+    _wr(p, s.replace(old, new))
+
+_main = "sapp/main.cc"
+
+# 23. Log: jejak crash (backtrace) + klik terakhir
+_one(_main, "std::signal(SIGABRT, crashHandler);\n", "std::signal(SIGABRT, crashHandler);\n    nanoem_install_crash_trace();\n")
+_decl = 'extern "C" void nanoem_install_crash_trace(void);\nextern "C" void nanoem_clear_screen(void);\n'
+_wr(_main, _decl + _rd(_main) + r'''
+#include <unwind.h>
+#include <dlfcn.h>
+#include <signal.h>
+#include <unistd.h>
+#include <cstdio>
+#include <exception>
+static char g_lastClick[160] = "(belum ada)";
+extern "C" void nanoem_note_click(const char *label)
+{
+    std::snprintf(g_lastClick, sizeof(g_lastClick), "%s", label ? label : "?");
+    nanoem_log_line("CLICK", g_lastClick);
+}
+struct NanoemTrace { int depth; };
+static _Unwind_Reason_Code nanoem_trace_frame(struct _Unwind_Context *context, void *arg)
+{
+    NanoemTrace *t = static_cast<NanoemTrace *>(arg);
+    const uintptr_t pc = _Unwind_GetIP(context);
+    if (!pc) return _URC_NO_REASON;
+    Dl_info info = {};
+    char line[512];
+    if (dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fname) {
+        std::snprintf(line, sizeof(line), "#%02d %s +0x%zx %s", t->depth, info.dli_fname,
+            static_cast<size_t>(pc - reinterpret_cast<uintptr_t>(info.dli_fbase)), info.dli_sname ? info.dli_sname : "");
+    }
+    else {
+        std::snprintf(line, sizeof(line), "#%02d pc=%p", t->depth, reinterpret_cast<void *>(pc));
+    }
+    nanoem_log_line("TRACE", line);
+    return ++t->depth < 40 ? _URC_NO_REASON : _URC_END_OF_STACK;
+}
+static void nanoem_crash_trace(int sig, siginfo_t *si, void *)
+{
+    char line[256];
+    std::snprintf(line, sizeof(line), "signal=%d addr=%p klik_terakhir=%s", sig, si ? si->si_addr : nullptr, g_lastClick);
+    nanoem_log_line("CRASH", line);
+    NanoemTrace t = { 0 };
+    _Unwind_Backtrace(nanoem_trace_frame, &t);
+    _exit(128 + sig);
+}
+extern "C" void nanoem_install_crash_trace(void)
+{
+    static char stack[65536];
+    stack_t ss = {};
+    ss.ss_sp = stack;
+    ss.ss_size = sizeof(stack);
+    sigaltstack(&ss, nullptr);
+    struct sigaction sa = {};
+    sa.sa_sigaction = nanoem_crash_trace;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    const int signals[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL };
+    for (int s : signals) sigaction(s, &sa, nullptr);
+    std::set_terminate([]() {
+        try {
+            if (std::exception_ptr e = std::current_exception()) std::rethrow_exception(e);
+        }
+        catch (const std::exception &e) { nanoem_log_line("EXCEPTION", e.what()); }
+        catch (...) { nanoem_log_line("EXCEPTION", "tidak dikenal"); }
+        abort();
+    });
+}
+
+/* 27. bersihkan layar tiap frame agar area yang tidak digambar UI tidak jadi "glitch" */
+extern "C" void nanoem_clear_screen(void)
+{
+    typedef void (*Bind)(unsigned, unsigned);
+    typedef void (*Color)(float, float, float, float);
+    typedef void (*Clear)(unsigned);
+    typedef void (*Toggle)(unsigned);
+    typedef unsigned char (*IsOn)(unsigned);
+    static void *lib = dlopen("libGLESv3.so", RTLD_NOW);
+    if (!lib) return;
+    static Bind bind = reinterpret_cast<Bind>(dlsym(lib, "glBindFramebuffer"));
+    static Color color = reinterpret_cast<Color>(dlsym(lib, "glClearColor"));
+    static Clear clear = reinterpret_cast<Clear>(dlsym(lib, "glClear"));
+    static Toggle enable = reinterpret_cast<Toggle>(dlsym(lib, "glEnable"));
+    static Toggle disable = reinterpret_cast<Toggle>(dlsym(lib, "glDisable"));
+    static IsOn isOn = reinterpret_cast<IsOn>(dlsym(lib, "glIsEnabled"));
+    if (!bind || !color || !clear || !enable || !disable || !isOn) return;
+    const bool scissor = isOn(0x0C11) != 0;
+    bind(0x8D40, 0);
+    disable(0x0C11);
+    color(0.14f, 0.14f, 0.14f, 1.0f);
+    clear(0x4000);
+    if (scissor) enable(0x0C11);
+}
+''')
+_one(_main, "window->draw();\n        vmFrame(window);", "nanoem_clear_screen();\n        window->draw();\n        vmFrame(window);")
+
+# klik tombol/menu/kolom dicatat, dan 26. kolom angka tidak balik ke nilai lama
+_guard = r'''
+extern "C" void nanoem_note_click(const char *label) __attribute__((weak));
+namespace {
+struct NanoemClick {
+    const char *label;
+    ~NanoemClick() { if (nanoem_note_click && ImGui::IsItemDeactivated()) nanoem_note_click(label); }
+};
+/* nilai yang sedang diedit disimpan sampai kolom dilepas, walau pemilik nilai menimpanya tiap frame */
+struct NanoemKeep {
+    ImGuiID id;
+    void *data;
+    size_t size;
+    static ImGuiID s_id;
+    static unsigned char s_value[8];
+    NanoemKeep(const char *label, ImGuiDataType type, void *p)
+        : id(0), data(p), size(ImGui::DataTypeGetInfo(type)->Size)
+    {
+        ImGuiContext &g = *GImGui;
+        id = g.CurrentWindow->GetID(label);
+        if (s_id == id && size <= sizeof(s_value) && (g.ActiveId == id || g.ActiveIdPreviousFrame == id))
+            memcpy(data, s_value, size);
+    }
+    ~NanoemKeep()
+    {
+        ImGuiContext &g = *GImGui;
+        if (g.ActiveId == id && g.ActiveIdHasBeenEditedBefore && size <= sizeof(s_value)) {
+            s_id = id;
+            memcpy(s_value, data, size);
+        }
+        else if (s_id == id && g.ActiveId != id) {
+            s_id = 0;
+        }
+    }
+};
+ImGuiID NanoemKeep::s_id = 0;
+unsigned char NanoemKeep::s_value[8];
+}
+'''
+_widgets = glob.glob("**/imgui_widgets.cpp", recursive=True)
+assert _widgets, "imgui_widgets.cpp tidak ditemukan"
+for _p in _widgets:
+    _s = _rd(_p)
+    _i = _s.index("\nbool ImGui::ButtonEx(")
+    # sisipkan sebelum fungsi widget pertama yang memakai guard
+    _s = _s[:_i] + _guard + _s[_i:]
+    for _name in ("ButtonEx", "Checkbox", "Selectable", "BeginCombo", "DragScalar", "SliderScalar"):
+        _m = re.search(r"\nbool ImGui::%s\(const char\* label[^\n]*\)\n\{\n" % _name, _s)
+        assert _m, "Fungsi ImGui::%s tidak ditemukan" % _name
+        _add = "    NanoemClick nanoemClick = { label };\n"
+        if _name.endswith("Scalar"):
+            _add += "    NanoemKeep nanoemKeep(label, data_type, p_data);\n"
+        _s = _s[:_m.end()] + _add + _s[_m.end():]
+    _wr(_p, _s)
+print("OK: jejak crash, catatan klik, dan kolom angka")
+
+# 24. FPS physics: maju sesuai waktu asli dan dibatasi, supaya frame lambat tidak memicu makin banyak substep
+_one("emapp/src/Project.cc", "                delta = advanced ? physicsSimulationTimeStep() / fpsRate : 0;\n            }\n",
+     "                delta = advanced ? physicsSimulationTimeStep() / fpsRate : 0;\n            }\n"
+     "            else {\n"
+     "                delta = glm::min(delta / fpsRate, 1.0f / 15.0f);\n"
+     "            }\n")
+print("OK: FPS physics")
+
+# 25. (13)(13b): kotak teks Android asli berisi teks kolom, jadi salin/tempel/geser kursor berfungsi
+_form = [p for p in glob.glob("emapp/src/**/*.cc", recursive=True) if "std::string &value = field[active];" in _rd(p)]
+assert len(_form) == 1, "Form Simpan tidak ditemukan"
+_f = _form[0]
+_one(_f, "std::string &value = field[active];\n",
+     "std::string &value = field[active];\n"
+     "                        if (g_nanoemText[0] == 1) {\n"
+     "                            value.clear();\n"
+     "                            for (const char *s = g_nanoemText + 1; *s; s++) if (*s != '\\n') value.push_back(*s);\n"
+     "                            fresh = false;\n"
+     "                            g_nanoemText[0] = 0;\n"
+     "                        }\n")
+_one(_f, "                    if (__atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) {\n                        std::string &value",
+     "                    {\n"
+     "                        static int lastFrame = -2, lastActive = -1;\n"
+     "                        const int now = ImGui::GetFrameCount();\n"
+     "                        if (now != lastFrame + 1 || lastActive != (int) active) g_nanoemFieldSeq++;\n"
+     "                        lastFrame = now;\n"
+     "                        lastActive = (int) active;\n"
+     "                        std::snprintf(g_nanoemFieldText, sizeof(g_nanoemFieldText), \"%s\", field[active].c_str());\n"
+     "                    }\n"
+     "                    if (__atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) {\n                        std::string &value")
+_s = _rd(_f)
+_i = _s.index('extern "C" { int g_nanoemSaveType')
+_wr(_f, _s[:_i] + '#include <cstdio>\nextern "C" { extern int g_nanoemFieldSeq; extern char g_nanoemFieldText[512]; }\n' + _s[_i:])
+_one(_main, "    if (!g_nanoemFormOpen && __atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) {\n",
+     "    if (!g_nanoemFormOpen && g_nanoemText[0] == 1) __atomic_store_n(&g_nanoemTextReady, 0, __ATOMIC_RELEASE);\n"
+     "    if (!g_nanoemFormOpen && __atomic_load_n(&g_nanoemTextReady, __ATOMIC_ACQUIRE)) {\n")
+_wr(_main, _rd(_main) + r'''
+extern "C" { int g_nanoemFieldSeq = 0; char g_nanoemFieldText[512] = { 0 }; int g_nanoemExit = 0; }
+extern "C" JNIEXPORT jint JNICALL Java_com_nanoem_app_NanoActivity_nativeFieldSeq(JNIEnv *, jclass)
+{
+    return g_nanoemFormOpen ? g_nanoemFieldSeq : -1;
+}
+extern "C" JNIEXPORT jbyteArray JNICALL Java_com_nanoem_app_NanoActivity_nativeField(JNIEnv *env, jclass)
+{
+    const jsize size = static_cast<jsize>(strnlen(g_nanoemFieldText, sizeof(g_nanoemFieldText) - 1));
+    jbyteArray data = env->NewByteArray(size);
+    env->SetByteArrayRegion(data, 0, size, reinterpret_cast<const jbyte *>(g_nanoemFieldText));
+    return data;
+}
+''')
+
+# 28. Menu File > Exit: simpan pengaturan (bukan project) lalu tutup aplikasi
+_one(_main, "const int request = __atomic_exchange_n(&g_nanoemKbRequest",
+     "if (__atomic_exchange_n(&g_nanoemExit, 0, __ATOMIC_ACQ_REL)) {\n"
+     "        nanoem_save_layout_json();\n"
+     "        nanoem_log_line(\"EXIT\", \"keluar dari menu\");\n"
+     "        flags |= 8;\n"
+     "    }\n"
+     "    const int request = __atomic_exchange_n(&g_nanoemKbRequest")
+_s = _rd(_main)
+_wr(_main, 'extern "C" int g_nanoemExit;\n' + _s)
+_hits = 0
+for _p in glob.glob("emapp/src/**/*.cc", recursive=True) + glob.glob("sapp/src/**/*.cc", recursive=True):
+    _s = _rd(_p)
+    _new, _n = re.subn(r"(\n[ \t]*case [\w:]*kMenuItemTypeFileExit: *\{?\n)",
+                       r"\1#if defined(__ANDROID__)\n        nanoem_request_exit();\n#endif\n", _s)
+    if _n:
+        _i = _new.index("\nnamespace ")
+        _new = _new[:_i] + '\nextern "C" void nanoem_request_exit(void);\n' + _new[_i:]
+        _wr(_p, _new)
+        _hits += _n
+        print("OK: menu Exit di " + _p)
+if not _hits:
+    print("PERINGATAN: target menu Exit tidak ditemukan, Exit belum berfungsi")
+_wr(_main, _rd(_main) + 'extern "C" void nanoem_request_exit(void) { __atomic_store_n(&g_nanoemExit, 1, __ATOMIC_RELEASE); }\n')
