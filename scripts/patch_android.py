@@ -3704,3 +3704,128 @@ for _p in ("emapp/src/Motion.cc", "emapp/src/PerspectiveCamera.cc"):
     with open(_p, "w") as f:
         f.write(_src.replace(_line, "/* tidak disimpan per keyframe */\n"))
 print("OK: kurva tulang dan kamera diperbaiki")
+
+
+# 36. Timeline ala Mine-imator (tahap 1): penggaris frame, baris objek berwarna, posisi panel tetap
+_w = "emapp/src/internal/ImGuiWindow.cc"
+_swap(_w, "static float s_nanoemZoom = 1.0f;", r'''/* geometri grid dari frame sebelumnya, dipakai penggaris */
+static float s_mtOriginX = 0, s_mtStep = 0;
+static unsigned s_mtStart = 0;
+
+static ImU32
+nanoemRowColor(int type)
+{
+    static const ImU32 colors[] = { IM_COL32(120, 200, 255, 255), IM_COL32(255, 205, 90, 255),
+        IM_COL32(140, 225, 140, 255), IM_COL32(255, 140, 170, 255), IM_COL32(190, 160, 255, 255) };
+    return colors[static_cast<unsigned>(type) % 5];
+}
+
+/* latar satu baris; tinggi dan warnanya sama di kolom nama dan di grid */
+static void
+nanoemRowBackground(int index, bool selected, float extent, float gap)
+{
+    const float top = ImGui::GetCursorScreenPos().y - gap * 0.5f, left = ImGui::GetWindowPos().x,
+                right = left + ImGui::GetWindowWidth(), bottom = top + extent + gap;
+    ImDrawList *draw = ImGui::GetWindowDrawList();
+    draw->AddRectFilled(ImVec2(left, top), ImVec2(right, bottom),
+        selected ? IM_COL32(70, 110, 190, 110) : (index % 2 ? IM_COL32(255, 255, 255, 14) : IM_COL32(0, 0, 0, 40)));
+    draw->AddLine(ImVec2(left, bottom), ImVec2(right, bottom), IM_COL32(0, 0, 0, 160));
+}
+
+static float s_nanoemZoom = 1.0f;''')
+
+# penggaris: ketuk atau geser untuk pindah frame
+_swap(_w, "        const nanoem_f32_t tracksHeight = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4;\n", r'''        {
+            const float height = ImGui::GetTextLineHeight() * 1.6f, width = ImGui::GetContentRegionAvail().x;
+            const ImVec2 pos = ImGui::GetCursorScreenPos(), end(pos.x + width, pos.y + height);
+            ImGui::InvisibleButton("##timeline.ruler", ImVec2(width, height));
+            ImDrawList *draw = ImGui::GetWindowDrawList();
+            draw->AddRectFilled(pos, end, IM_COL32(24, 26, 32, 255));
+            draw->AddText(ImVec2(pos.x + 6, pos.y + height * 0.2f), IM_COL32(170, 180, 200, 255), "Objek");
+            const float left = pos.x + tracksWidth;
+            if (s_mtStep > 0) {
+                draw->PushClipRect(ImVec2(left, pos.y), end, true);
+                unsigned every = 5;
+                while (every * s_mtStep < ImGui::CalcTextSize("00000").x) {
+                    every *= 2;
+                }
+                for (unsigned f = s_mtStart; s_mtOriginX + s_mtStep * (f - s_mtStart) < end.x; f++) {
+                    const float x = s_mtOriginX + s_mtStep * (f - s_mtStart);
+                    const bool major = f % every == 0;
+                    draw->AddLine(ImVec2(x, end.y - height * (major ? 0.45f : 0.2f)), ImVec2(x, end.y),
+                        IM_COL32(150, 150, 160, 255));
+                    if (major) {
+                        char label[16];
+                        StringUtils::format(label, sizeof(label), "%u", f);
+                        draw->AddText(ImVec2(x + 3, pos.y), IM_COL32(210, 210, 220, 255), label);
+                    }
+                }
+                if (frameIndex >= s_mtStart) {
+                    const float x = s_mtOriginX + s_mtStep * (frameIndex - s_mtStart), half = height * 0.28f;
+                    draw->AddTriangleFilled(ImVec2(x - half, end.y - half * 1.4f), ImVec2(x + half, end.y - half * 1.4f),
+                        ImVec2(x, end.y), IM_COL32(0, 255, 0, 255));
+                }
+                draw->PopClipRect();
+                if (ImGui::IsItemActivated() && !project->isPlaying()) {
+                    /* tampilan dikunci selama ditekan; geseran selanjutnya ditangani oleh grid */
+                    s_nanoemScrub = true;
+                    s_nanoemScrubStart = s_mtStart;
+                    const float value = s_mtStart + (ImGui::GetIO().MousePos.x - s_mtOriginX) / s_mtStep + 0.5f;
+                    const nanoem_frame_index_t target = value > 0 ? static_cast<nanoem_frame_index_t>(value) : 0;
+                    s_nanoemScrubLast = target;
+                    if (target != frameIndex) {
+                        frameIndex = target;
+                        frameIndexChanged = true;
+                    }
+                }
+            }
+        }
+        const nanoem_f32_t tracksHeight = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4;
+''')
+
+# kolom nama: jarak baris diperbesar, latar, indentasi, panah, label warna
+_swap(_w, "    const Project::TrackList *allTracks = project->allTracks();\n    for (Project::TrackList::const_iterator it = allTracks->begin(), end = allTracks->end(); it != end; ++it) {\n        ITrack *track = *it;\n        tracks.push_back(track);\n",
+      "    const float rowGap = ImGui::GetTextLineHeight() * 0.6f;\n"
+      "    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, rowGap));\n"
+      "    const Project::TrackList *allTracks = project->allTracks();\n    for (Project::TrackList::const_iterator it = allTracks->begin(), end = allTracks->end(); it != end; ++it) {\n        ITrack *track = *it;\n        tracks.push_back(track);\n")
+_swap(_w, "            drawTrack(track, i, activeModel, selectedTracks);\n",
+      "            nanoemRowBackground(i, track->isSelected(), ImGui::GetTextLineHeight(), rowGap);\n"
+      "            {\n"
+      "                const ImVec2 pos = ImGui::GetCursorScreenPos();\n"
+      "                const float indent = track->parent() ? ImGui::GetTextLineHeight() : 0.0f;\n"
+      "                ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(pos.x + indent, pos.y),\n"
+      "                    ImVec2(pos.x + indent + 5, pos.y + ImGui::GetTextLineHeight()),\n"
+      "                    nanoemRowColor(static_cast<int>(track->type())));\n"
+      "                ImGui::SetCursorScreenPos(ImVec2(pos.x + indent + 10, pos.y));\n"
+      "            }\n"
+      "            drawTrack(track, i, activeModel, selectedTracks);\n")
+_swap(_w, "        }\n    }\n    if (!selectedTracks.empty()) {\n", "        }\n    }\n    ImGui::PopStyleVar();\n    if (!selectedTracks.empty()) {\n")
+_swap(_w, "        ImGui::TextUnformatted(icon);\n        ImGui::SameLine();\n",
+      "        {\n"
+      "            const float size = ImGui::GetTextLineHeight();\n"
+      "            const ImU32 color = IM_COL32(220, 220, 230, 255);\n"
+      "            if (track->isExpanded()) {\n"
+      "                ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(pos.x, pos.y + size * 0.3f),\n"
+      "                    ImVec2(pos.x + size * 0.7f, pos.y + size * 0.3f), ImVec2(pos.x + size * 0.35f, pos.y + size * 0.75f), color);\n"
+      "            }\n"
+      "            else {\n"
+      "                ImGui::GetWindowDrawList()->AddTriangleFilled(ImVec2(pos.x + size * 0.15f, pos.y + size * 0.15f),\n"
+      "                    ImVec2(pos.x + size * 0.15f, pos.y + size * 0.85f), ImVec2(pos.x + size * 0.6f, pos.y + size * 0.5f), color);\n"
+      "            }\n"
+      "        }\n"
+      "        ImGui::Dummy(ImVec2(iconWidth, ImGui::GetTextLineHeight()));\n"
+      "        ImGui::SameLine();\n")
+_swap(_w, "        ImGui::TextUnformatted(reinterpret_cast<const char *>(kFACircle));\n        ImGui::SameLine();\n", "")
+
+# grid: baris yang sama tinggi, garis lebih bersih
+_swap(_w, "    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(deviceScaleRatio, style.ItemSpacing.y));\n",
+      "    const float rowGap = ImGui::GetTextLineHeight() * 0.6f;\n"
+      "    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(deviceScaleRatio, rowGap));\n")
+_swap(_w, "        else if (i % 5 == 0) {\n            color = IM_COL32(0x7f, 0x7f, 0x7f, 0xff);\n        }\n        else {\n            color = IM_COL32(0x4f, 0x4f, 0x4f, 0xff);\n        }\n",
+      "        else if (i % 30 == 0) {\n            color = IM_COL32(0x70, 0x70, 0x80, 0xff);\n        }\n        else if (i % 5 == 0) {\n            color = IM_COL32(0x45, 0x45, 0x4f, 0xff);\n        }\n")
+_swap(_w, "            ImVec2 offsetFrom = ImGui::GetCursorScreenPos(), offsetTo(offsetFrom);\n            offsetFrom.x = 0;\n            offsetTo.x = 0xffff;\n            draw->AddLine(offsetFrom, offsetTo, IM_COL32(0x4f, 0x4f, 0x4f, 0xff), lineWidth);\n            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + margin);\n",
+      "            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + margin);\n"
+      "            nanoemRowBackground(i, track->isSelected(), extent, rowGap);\n")
+_swap(_w, "    ImGui::PopStyleVar(4);\n    const bool wasScrubbing = s_nanoemScrub;\n",
+      "    ImGui::PopStyleVar(4);\n    s_mtOriginX = originX;\n    s_mtStep = step;\n    s_mtStart = startFrameIndex;\n    const bool wasScrubbing = s_nanoemScrub;\n")
+print("OK: timeline tahap 1")
