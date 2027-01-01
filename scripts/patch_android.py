@@ -4205,3 +4205,203 @@ static int64_t tlDraw(Project *project, float labelWidth)
 with open(_w, "w") as f:
     f.write(_src)
 print("OK: timeline tahap 3")
+
+
+# 39. Menu audio jadi satu baris yang bisa digeser; nilai ketikan (rotasi, posisi, dll.) tidak balik lagi
+import re
+_w = "emapp/src/internal/ImGuiWindow.cc"
+with open(_w) as f:
+    _src = f.read()
+
+# penyebab nilai balik: perubahan PERTAMA hanya membuat "state" tanpa menerapkan angkanya.
+# Saat digeser, frame berikutnya menutupinya; saat diketik hanya ada satu perubahan, jadi hilang.
+_count = 0
+_pos = 0
+while True:
+    _m = re.compile(r"\n([ \t]+)(m_\w+State) = nanoem_new\([^\n]*\);\n").search(_src, _pos)
+    if not _m:
+        break
+    _pos = _m.end()
+    _indent, _name = _m.group(1), _m.group(2)
+    _start = _src.rfind("\nImGuiWindow::", 0, _m.start())
+    _prev = re.findall(re.escape(_name) + r"->(setValue|deform)\((.*)\);\n", _src[_start:_m.start()])
+    if _prev:
+        _call = "%s%s->%s(%s);\n" % (_indent, _name, _prev[-1][0], _prev[-1][1])
+        _src = _src[:_m.end()] + _call + _src[_m.end():]
+        _pos += len(_call)
+        _count += 1
+assert _count >= 8, "Target nilai ketikan tidak cocok: %d" % _count
+
+# satu baris menu
+_i = _src.index("    const float row = ImGui::GetFrameHeightWithSpacing();\n    return s_tlOpen ?")
+_j = _src.index("}\n", _i)
+_src = _src[:_i] + ("    const float bar = ImGui::GetFrameHeightWithSpacing() + 10;\n"
+    "    return s_tlOpen ? bar + tlLanes() * ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y : bar;\n") + _src[_j:]
+_i = _src.index('    if (ImGui::Button(s_tlOpen ? "Audio [-]###tl.open"')
+_j = _src.index("    const int lanes = tlLanes();\n    const float lane", _i)
+_src = _src[:_i] + r'''    /* geser ke samping (atau scroll) untuk melihat tombol lain; geseran tidak dianggap ketukan */
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 8.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::BeginChild("##tl.bar", ImVec2(0, ImGui::GetFrameHeight() + 10), false,
+        ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    {
+        static bool dragging = false;
+        const float slop = ImGui::GetFrameHeight() * 0.35f;
+        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            dragging = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+        }
+        const bool moved = dragging && io.MouseDragMaxDistanceSqr[0] > slop * slop;
+        if (moved && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            ImGui::SetScrollX(ImGui::GetScrollX() - io.MouseDelta.x);
+        }
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) && io.MouseWheel != 0) {
+            ImGui::SetScrollX(ImGui::GetScrollX() - io.MouseWheel * ImGui::GetFrameHeight() * 2);
+        }
+        auto button = [&](const char *label) {
+            const bool pressed = ImGui::Button(label);
+            ImGui::SameLine();
+            return pressed && !moved;
+        };
+        if (button(s_tlOpen ? "Audio [-]###tl.open" : "Audio [+]###tl.open")) { s_tlOpen = !s_tlOpen; }
+        if (button(s_tl.append ? "Batal###tl.add" : "+Audio###tl.add") && !playing) {
+            s_tl.append = !s_tl.append;
+            if (s_tl.append) {
+                project->eventPublisher()->publishQueryOpenSingleFileDialogEvent(
+                    IFileManager::kDialogTypeOpenAudioFile, BaseAudioPlayer::loadableExtensions());
+            }
+        }
+        if (button("Potong") && !playing) { tlCut(head); changed = true; }
+        if (button("Hapus") && !playing && s_tl.selected >= 0 && s_tl.selected < int(s_tl.clips.size())) {
+            s_tl.clips.erase(s_tl.clips.begin() + s_tl.selected);
+            s_tl.selected = -1;
+            changed = true;
+        }
+        if (button("Marker")) {
+            auto it = std::find(s_tl.markers.begin(), s_tl.markers.end(), frame);
+            if (it == s_tl.markers.end()) { s_tl.markers.push_back(frame); } else { s_tl.markers.erase(it); }
+            if (!s_tl.sources.empty()) { tlStore(true); }
+        }
+        if (button("A")) { s_tl.a = int(frame); }
+        if (button("B")) { s_tl.b = int(frame); }
+        if (button("A-B>From/To") && s_tl.a >= 0 && s_tl.b >= 0 && s_tl.a != s_tl.b) {
+            TimelineSegment segment(project->playingSegment());
+            segment.m_from = std::min(s_tl.a, s_tl.b);
+            segment.m_to = std::max(s_tl.a, s_tl.b);
+            segment.m_enableFrom = segment.m_enableTo = true;
+            project->setPlayingSegment(segment);
+        }
+        if (button("Zoom -")) { s_nanoemZoom = std::max(0.15f, s_nanoemZoom / 1.4f); }
+        if (button("Zoom +")) { s_nanoemZoom = std::min(4.0f, s_nanoemZoom * 1.4f); }
+        if (s_tl.a >= 0 && s_tl.b >= 0) {
+            const int n = std::abs(s_tl.b - s_tl.a);
+            ImGui::Text("A-B: %d frame (%.2f dtk)", n, n / 30.0);
+        }
+        else {
+            ImGui::Text("%.2f dtk", head);
+        }
+    }
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+    if (!s_tlOpen) { return seekTo; }
+
+''' + _src[_j:]
+with open(_w, "w") as f:
+    f.write(_src)
+print("OK: menu audio satu baris; %d kolom nilai diperbaiki" % _count)
+
+
+# 40. Menu keyframe (Copy/Paste/Cut ... Select/Scale) jadi satu baris yang bisa digeser; baris timeline lebih tinggi
+_w = "emapp/src/internal/ImGuiWindow.cc"
+_swap(_w, "bool\nImGuiWindow::handleButton(const char *label, nanoem_f32_t width, bool enabled)\n{\n",
+      "static bool s_barDrag = false, s_barSwipe = false; /* menu geser: geseran tidak dianggap ketukan */\n\n"
+      "bool\nImGuiWindow::handleButton(const char *label, nanoem_f32_t width, bool enabled)\n{\n")
+_swap(_w, "        pressed = ImGui::Button(label, size);\n    }\n    else {\n        ImGui::PushStyleColor(ImGuiCol_Text, kColorTextDisabled);\n",
+      "        pressed = ImGui::Button(label, size) && !s_barSwipe;\n    }\n    else {\n        ImGui::PushStyleColor(ImGuiCol_Text, kColorTextDisabled);\n")
+
+with open(_w) as f:
+    _src = f.read()
+
+# susun ulang: semua bersebelahan, lebar otomatis
+_i = _src.index('    if (handleButton(tr("nanoem.gui.keyframe.copy"), (ImGui::GetContentRegionAvail().x - padding) / 3.0f,')
+_j = _src.index("ImGuiWindow::drawKeyframeSelectionPanel(Project *project, nanoem_f32_t padding)\n{", _i)
+_k = _src.rindex("}\n\nvoid\n", _i, _j)
+_body = _src[_i:_k]
+_body = re.sub(r"\(ImGui::GetContentRegionAvail\(\)\.x - padding\) / [23]\.0f|ImGui::GetContentRegionAvail\(\)\.x - padding", "0", _body)
+_a = _body.find("    if (padding > 0) {\n")
+while _a >= 0:
+    _b = _body.index("\n    }\n", _a) + len("\n    }\n")
+    _body = _body[:_a] + ("    ImGui::SameLine();\n" if "Dummy(ImVec2(padding, 0));\n        ImGui::Dummy" in _body[_a:_b] else "") + _body[_b:]
+    _a = _body.find("    if (padding > 0) {\n")
+_src = _src[:_i] + _body + "    ImGui::SameLine();\n" + _src[_k:]
+
+_i = _src.index("ImGuiWindow::drawKeyframeSelectionPanel(Project *project, nanoem_f32_t padding)\n{")
+_j = _src.index("ImGuiWindow::drawViewport(Project *project", _i)
+_sel = _src[_i:_j]
+_a = _sel.index("    if (padding > 0) {\n")
+_b = _sel.index("    if (Model *activeModel", _a)
+_sel = _sel[:_a] + "    ImGui::PushItemWidth(ImGui::GetFrameHeight() * 6);\n" + _sel[_b:]
+_sel = _sel.replace("    ImGui::PushItemWidth(-1);\n", "    ImGui::PushItemWidth(ImGui::GetFrameHeight() * 4);\n", 1)
+_sel = _sel.replace("    ImGui::PushItemWidth((ImGui::GetContentRegionAvail().x - padding) / 2.0f);\n",
+                    "    ImGui::PushItemWidth(ImGui::GetFrameHeight() * 4);\n", 1)
+_sel = _sel.replace("    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x - padding);\n",
+                    "    if (ImGui::IsItemActivated()) {\n        s_barDrag = false;\n    }\n"
+                    "    ImGui::PushItemWidth(ImGui::GetFrameHeight() * 4);\n", 1)
+_sel = _sel.replace("    ImGui::PopItemWidth();\n    ImGui::PopItemWidth();\n",
+                    "    if (ImGui::IsItemActivated()) {\n        s_barDrag = false;\n    }\n"
+                    "    ImGui::PopItemWidth();\n    ImGui::PopItemWidth();\n", 1)
+_a = _sel.index("    if (padding > 0) {\n")
+_b = _sel.index("    bool buttonEnabled", _a)
+_sel = _sel[:_a] + "    ImGui::SameLine();\n" + _sel[_b:]
+_sel = re.sub(r"\(ImGui::GetContentRegionAvail\(\)\.x - padding\) / 2\.0f|\(ImGui::GetContentRegionAvail\(\)\.x - padding\)", "0", _sel)
+_a = _sel.index("    if (padding > 0) {\n")
+_b = _sel.index("\n    }\n", _a) + len("\n    }\n")
+_sel = _sel[:_a] + _sel[_b:]
+_src = _src[:_i] + _sel + _src[_j:]
+with open(_w, "w") as f:
+    f.write(_src)
+
+_swap(_w, "ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4 - tlPanelHeight(),\n",
+      "ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() - 12 - tlPanelHeight(),\n")
+with open(_w) as f:
+    _src = f.read()
+_i = _src.index("        const nanoem_f32_t keyframeActionPanelWidth = kTimelineKeyframeActionPanelWidth * devicePixelRatio;\n")
+_j = _src.index("        drawKeyframeSelectionPanel(project, padding);\n", _i) + len("        drawKeyframeSelectionPanel(project, padding);\n")
+_src = _src[:_i] + r'''        ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 8.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::BeginChild("##keyframe.bar", ImVec2(0, ImGui::GetFrameHeight() + 10), false,
+            ImGuiWindowFlags_HorizontalScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        {
+            const ImGuiIO &io = ImGui::GetIO();
+            const float slop = ImGui::GetFrameHeight() * 0.35f;
+            const bool hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                s_barDrag = hovered;
+            }
+            s_barSwipe = s_barDrag && io.MouseDragMaxDistanceSqr[0] > slop * slop;
+            if (s_barSwipe && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                ImGui::SetScrollX(ImGui::GetScrollX() - io.MouseDelta.x);
+            }
+            if (hovered && io.MouseWheel != 0) {
+                ImGui::SetScrollX(ImGui::GetScrollX() - io.MouseWheel * ImGui::GetFrameHeight() * 2);
+            }
+            drawKeyframeActionPanel(project, 0);
+            drawKeyframeSelectionPanel(project, 0);
+            s_barSwipe = false;
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+''' + _src[_j:]
+with open(_w, "w") as f:
+    f.write(_src)
+# From/To seleksi: terapkan saat dilepas setelah digeser (sebelumnya nilai geseran hilang)
+for _n in ("from", "to"):
+    with open(_w) as f:
+        _src = f.read()
+    _a = _src.index('    if (handleDragScalarN("##timeline.select.range.%s"' % _n)
+    _b = _src.index("        project->setSelectionSegment(segment);\n", _a)
+    _part = _src[_a:_b].replace('    if (handleDragScalarN(', '    handleDragScalarN(', 1).replace(
+        '"%u" , ', '"%u", ').replace(" &&\n        ImGui::IsItemDeactivatedAfterEdit()) {\n",
+        ";\n    if (ImGui::IsItemDeactivatedAfterEdit()) {\n")
+    with open(_w, "w") as f:
+        f.write(_src[:_a] + _part + _src[_b:])
+print("OK: menu keyframe satu baris")
