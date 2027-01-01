@@ -2,16 +2,33 @@
 
 Port Android tidak resmi dari [nanoem](https://github.com/hkrn/nanoem) karya hkrn, aplikasi animasi model MMD.
 
-Info terkini per **31 Desember 2026**.
+Info terkini per **1 Januari 2027**.
 
 ## Perubahan terbaru
 
-- Tombol atau gestur **Kembali** diabaikan, jadi aplikasi tidak tertutup tanpa sengaja. Keluar lewat **File > Exit**.
-- Di mode kursor, sentuhan di area bebas hanya menggeser kursor. Ketuk, tahan, ketuk lalu geser, geser 2 jari, dan cubit dimatikan.
-- Ekspor video mengikuti **From/To** dari panel Play.
-- Mengubah angka From/To otomatis mengaktifkan kotak centangnya.
+**Animasi dan timeline**
 
-> Perubahan di atas sudah diterapkan di `scripts/patch_android.py`, tetapi belum diuji di HP.
+- Kurva interpolasi **tulang model** dan **kamera** dihitung halus, dan tiap jenis gerak memakai kurvanya sendiri. Ini memperbaiki gerakan patah-patah.
+- Nilai **From/To** tidak lagi balik saat pindah frame.
+- Panel **Timeline Audio**: marker, seleksi A-B, geser, potong, dan pangkas klip hingga 4 track.
+- Garis hijau timeline bisa digeser, dan skala frame bisa diatur dengan scroll.
+
+**Ekspor**
+
+- Dialog ekspor video punya pilihan **From/To** dan **FPS 30/60**.
+- Ekspor gambar memakai pose dan kamera yang terlihat di layar, walau belum di-Register.
+
+**Aplikasi**
+
+- Kolom angka mempertahankan nilai yang sedang diedit.
+- Form simpan dan New Project memakai kotak teks Android, jadi bisa salin, tempel, dan geser kursor.
+- Perbaikan FPS turun saat physics aktif dan area UI yang tampak glitch.
+- Log crash kini mencatat jejak kode dan klik terakhir.
+- **File > Exit** menutup aplikasi dan menyimpan pengaturan (bukan project).
+- Tombol atau gestur **Kembali** diabaikan.
+- Di mode kursor, sentuhan di area bebas hanya menggeser kursor.
+
+> Perubahan di atas sudah ada di `scripts/patch_android.py`, tetapi belum semuanya diuji di HP. Kotak teks Android juga membutuhkan `android.yml` terbaru.
 
 ## Kebutuhan perangkat
 
@@ -46,9 +63,9 @@ Di panel CFG, Anda bisa mengatur sensitivitas, kecepatan scroll, opasitas, ukura
 
 1. Atur **From** dan **To** di panel Play.
 2. Buka menu ekspor video.
-3. Periksa rentang dan resolusi (bawaan 720p), lalu lanjutkan.
+3. Periksa From/To, FPS (bawaan 60), dan resolusi (bawaan 720p), lalu tekan **OK**.
 
-Video diekspor sebagai MP4 60 fps. Jika gagal, coba 720p dan periksa `nanoem_debug.log`.
+Video diekspor sebagai MP4 30 atau 60 fps. Jangan pindah aplikasi atau mengubah ukuran layar selama ekspor. Jika gagal, coba 720p dan periksa `nanoem_debug.log`.
 
 ## Build APK
 
