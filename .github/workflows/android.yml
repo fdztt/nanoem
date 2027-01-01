@@ -185,6 +185,8 @@ jobs:
 
               <application
                   android:label="NanoEM"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher_round"
                   android:hasCode="true"
                   android:extractNativeLibs="true"
                   android:requestLegacyExternalStorage="true">
@@ -209,6 +211,17 @@ jobs:
           </manifest>
           EOF
 
+          # Ikon aplikasi transparan (pakai Icon_foreground.png langsung tanpa adaptive-icon background)
+          ICON_FILE=$(find . -maxdepth 4 -iname "icon_foreground.png" -not -path "./apk-build/*" -not -path "./build-*" | head -n 1)
+          if [ -z "$ICON_FILE" ]; then
+            echo "File Icon_foreground.png tidak ditemukan di repository!"
+            exit 1
+          fi
+          echo "Menggunakan ikon transparan: $ICON_FILE"
+
+          mkdir -p apk-build/res/mipmap-xxxhdpi
+          cp "$ICON_FILE" apk-build/res/mipmap-xxxhdpi/ic_launcher.png
+          cp "$ICON_FILE" apk-build/res/mipmap-xxxhdpi/ic_launcher_round.png
 
           # Tema: gambar sampai area kamera (notch) supaya layar penuh dan titik sentuh tidak bergeser
           mkdir -p apk-build/res/values
