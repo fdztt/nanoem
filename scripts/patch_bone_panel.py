@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# 29. Panel Bone + Morph: klik 1x menandai bone, klik 2x membuka panel melayang.
+# 29. Panel Bone + Morph: klik 1x menandai bone, klik 2x membuka panel di kanan viewport.
 #     Jalankan SETELAH patch_android.py.
 
 def patch(path, old, new):
@@ -40,93 +40,90 @@ patch(SC, """            nanoem_rsize_t boneIndex = m_stateControllerPtr->boneIn
                 lastX = logicalScaleCursorPosition.x;
                 lastY = logicalScaleCursorPosition.y;""")
 
-# --- panel melayang ---
-PANEL = r"""
-        if (g_nanoemBonePanel && project && project->activeModel()) {
-            Model *model = project->activeModel();
-            static float posX = 0.70f, posY = 0.10f; /* posisi relatif layar */
-            static bool collapsed = false, swiping = false;
-            const ImVec2 display = ImGui::GetIO().DisplaySize;
-            const ImGuiStyle &style = ImGui::GetStyle();
-            const float row = ImGui::GetFrameHeightWithSpacing(), bar = ImGui::GetFrameHeight() * 1.2f;
-            const float width = display.x * 0.27f;
-            const float height = collapsed ? bar + style.WindowPadding.y * 2 : display.y * 0.62f;
-            ImGui::SetNextWindowPos(ImVec2(display.x * posX, display.y * posY), ImGuiCond_Always);
-            ImGui::SetNextWindowSize(ImVec2(width, height), ImGuiCond_Always);
-            if (ImGui::Begin("##nanoem.bonePanel", nullptr,
-                    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
-                /* bar kecil: tahan lalu geser untuk memindahkan panel */
-                const float full = ImGui::GetContentRegionAvail().x;
-                const std::string title = std::string("= ") +
-                    model::Bone::nameConstString(model->activeBone(), "-") + "###nanoem.bonePanel.bar";
-                ImGui::Button(title.c_str(), ImVec2(full - (bar + style.ItemSpacing.x) * 2, bar));
+# --- panel menempel di kanan viewport (bagian dari jendela utama) ---
+OLD = """            ImGui::BeginChild("viewport", ImVec2(ImGui::GetContentRegionAvail().x, viewportHeight), false);
+            drawViewport(project, state, flags);
+            ImGui::EndChild();
+"""
+NEW = r"""            static float dockRatio = 0.24f; /* lebar panel relatif terhadap layar */
+            Model *dockModel = g_nanoemBonePanel ? project->activeModel() : nullptr;
+            const float available = ImGui::GetContentRegionAvail().x;
+            const float dockWidth = dockModel ? glm::min(deviceScaleWindowSize.x * dockRatio, available * 0.5f) : 0.0f;
+            const float dockSpacing = dockModel ? ImGui::GetStyle().ItemSpacing.x : 0.0f;
+            ImGui::BeginChild("viewport", ImVec2(available - dockWidth - dockSpacing, viewportHeight), false);
+            drawViewport(project, state, flags);
+            ImGui::EndChild();
+            if (dockModel) {
+                static bool swiping = false;
+                ImGui::SameLine();
+                ImGui::BeginChild("##nanoem.boneDock", ImVec2(dockWidth, viewportHeight), true,
+                    ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                const float row = ImGui::GetFrameHeightWithSpacing(), bar = ImGui::GetFrameHeight();
+                /* bar kecil di sisi kiri: tahan lalu geser untuk melebarkan atau menyempitkan panel */
+                ImGui::Button("##nanoem.boneDock.grip", ImVec2(bar * 0.5f, ImGui::GetContentRegionAvail().y));
                 if (ImGui::IsItemActive()) {
-                    const ImVec2 delta = ImGui::GetIO().MouseDelta;
-                    posX = glm::clamp(posX + delta.x / display.x, 0.0f, 1.0f - width / display.x);
-                    posY = glm::clamp(posY + delta.y / display.y, 0.0f, 0.90f);
+                    dockRatio = glm::clamp(
+                        dockRatio - ImGui::GetIO().MouseDelta.x / deviceScaleWindowSize.x, 0.18f, 0.40f);
                 }
                 ImGui::SameLine();
-                if (ImGui::Button(collapsed ? "+###nanoem.bonePanel.fold" : "-###nanoem.bonePanel.fold", ImVec2(bar, bar))) {
-                    collapsed = !collapsed;
-                }
-                ImGui::SameLine();
-                if (ImGui::Button("X###nanoem.bonePanel.close", ImVec2(bar, bar))) {
+                ImGui::BeginGroup();
+                ImGui::AlignTextToFramePadding();
+                ImGui::TextUnformatted(model::Bone::nameConstString(dockModel->activeBone(), "-"));
+                ImGui::SameLine(ImGui::GetWindowContentRegionMax().x - bar * 1.5f);
+                if (ImGui::Button("X###nanoem.boneDock.close", ImVec2(bar * 1.5f, bar))) {
                     g_nanoemBonePanel = 0;
                 }
-                if (!collapsed) {
-                    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 24.0f);
-                    ImGui::BeginChild("##nanoem.bonePanel.body", ImVec2(0, 0), false,
-                        ImGuiWindowFlags_AlwaysVerticalScrollbar);
-                    {
-                        const nanoem_model_bone_t *bonePtr = model->activeBone();
-                        const model::Bone *bone = model::Bone::cast(bonePtr);
-                        const float inner = ImGui::GetContentRegionAvail().x;
-                        ImGui::TextUnformatted("Posisi");
-                        ImGui::PushItemWidth(-1);
-                        Vector3 translation(bone ? bone->localUserTranslation() : Constants::kZeroV3);
-                        if (handleDragFloat3("##nanoem.bonePanel.translation", glm::value_ptr(translation),
-                                model::Bone::isMovable(bonePtr), kTranslationStepFactor, 0, 0, "%.2f",
-                                ImGuiSliderFlags_None)) {
-                            setModelBoneTranslation(translation, bonePtr, model, project);
-                        }
-                        if (handleVectorValueState(m_boneTranslationValueState)) {
-                            nanoem_delete_safe(m_boneTranslationValueState);
-                        }
-                        ImGui::TextUnformatted("Rotasi");
-                        Vector3 orientation(
-                            bone ? glm::degrees(glm::eulerAngles(bone->localUserOrientation())) : Constants::kZeroV3);
-                        if (handleDragFloat3("##nanoem.bonePanel.orientation", glm::value_ptr(orientation),
-                                model::Bone::isRotateable(bonePtr), kOrientationStepFactor, -180, 180, "%.1f",
-                                ImGuiSliderFlags_None)) {
-                            setModelBoneOrientation(glm::radians(orientation), bonePtr, model, project);
-                        }
-                        if (handleVectorValueState(m_boneOrientationValueState)) {
-                            nanoem_delete_safe(m_boneOrientationValueState);
-                        }
-                        ImGui::PopItemWidth();
-                        /* panel Bone dan Morph asli dipakai ulang, jadi fungsinya sama persis */
-                        drawBonePanel(ImVec2(inner / 1.3f, row * 10.0f), model, project);
-                        drawMorphPanel(ImVec2(inner / 1.7f, row * 9.0f), model, project);
-                        /* geser di area kosong untuk scroll vertikal */
-                        const ImGuiIO &io = ImGui::GetIO();
-                        if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                            swiping = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
-                                          ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
-                                !ImGui::IsAnyItemHovered();
-                        }
-                        if (swiping && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                            ImGui::SetScrollY(ImGui::GetScrollY() - io.MouseDelta.y);
-                        }
+                ImGui::Separator();
+                ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 18.0f * deviceScaleRatio);
+                ImGui::BeginChild("##nanoem.boneDock.body", ImVec2(0, 0), false,
+                    ImGuiWindowFlags_AlwaysVerticalScrollbar);
+                {
+                    const nanoem_model_bone_t *bonePtr = dockModel->activeBone();
+                    const model::Bone *bone = model::Bone::cast(bonePtr);
+                    const float inner = ImGui::GetContentRegionAvail().x;
+                    ImGui::TextUnformatted("Posisi");
+                    ImGui::PushItemWidth(-1);
+                    Vector3 translation(bone ? bone->localUserTranslation() : Constants::kZeroV3);
+                    if (handleDragFloat3("##nanoem.boneDock.translation", glm::value_ptr(translation),
+                            model::Bone::isMovable(bonePtr), kTranslationStepFactor, 0, 0, "%.2f",
+                            ImGuiSliderFlags_None)) {
+                        setModelBoneTranslation(translation, bonePtr, dockModel, project);
                     }
-                    ImGui::EndChild();
-                    ImGui::PopStyleVar();
+                    if (handleVectorValueState(m_boneTranslationValueState)) {
+                        nanoem_delete_safe(m_boneTranslationValueState);
+                    }
+                    ImGui::TextUnformatted("Rotasi");
+                    Vector3 orientation(
+                        bone ? glm::degrees(glm::eulerAngles(bone->localUserOrientation())) : Constants::kZeroV3);
+                    if (handleDragFloat3("##nanoem.boneDock.orientation", glm::value_ptr(orientation),
+                            model::Bone::isRotateable(bonePtr), kOrientationStepFactor, -180, 180, "%.1f",
+                            ImGuiSliderFlags_None)) {
+                        setModelBoneOrientation(glm::radians(orientation), bonePtr, dockModel, project);
+                    }
+                    if (handleVectorValueState(m_boneOrientationValueState)) {
+                        nanoem_delete_safe(m_boneOrientationValueState);
+                    }
+                    ImGui::PopItemWidth();
+                    /* panel Bone dan Morph asli dipakai ulang, jadi fungsinya sama persis */
+                    drawBonePanel(ImVec2(inner / 1.3f, row * 9.0f), dockModel, project);
+                    drawMorphPanel(ImVec2(inner / 1.7f, row * 9.0f), dockModel, project);
+                    /* geser di area kosong untuk scroll vertikal */
+                    if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                        swiping = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows |
+                                      ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                            !ImGui::IsAnyItemHovered();
+                    }
+                    if (swiping && ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                        ImGui::SetScrollY(ImGui::GetScrollY() - ImGui::GetIO().MouseDelta.y);
+                    }
                 }
+                ImGui::EndChild();
+                ImGui::PopStyleVar();
+                ImGui::EndGroup();
+                ImGui::EndChild();
             }
-            ImGui::End();
-        }
 """
-CALL = "        drawMainWindow(deviceScaleWindowSize, project, state, flags, seekable);\n"
-patch(UI, CALL, CALL + PANEL)
+patch(UI, OLD, NEW)
 
 # deklarasi flag, sebelum namespace pertama di ImGuiWindow.cc
 with open(UI, encoding="utf-8", errors="surrogateescape") as f:
