@@ -3829,3 +3829,157 @@ _swap(_w, "            ImVec2 offsetFrom = ImGui::GetCursorScreenPos(), offsetTo
 _swap(_w, "    ImGui::PopStyleVar(4);\n    const bool wasScrubbing = s_nanoemScrub;\n",
       "    ImGui::PopStyleVar(4);\n    s_mtOriginX = originX;\n    s_mtStep = step;\n    s_mtStart = startFrameIndex;\n    const bool wasScrubbing = s_nanoemScrub;\n")
 print("OK: timeline tahap 1")
+
+
+# 37. Timeline tahap 2: ketuk dua kali = keyframe baru, klik kanan = menu salin/potong/tempel/hapus
+_w = "emapp/src/internal/ImGuiWindow.cc"
+_swap(_w, "static float s_nanoemZoom = 1.0f;", r'''/* keyframe yang menunggu dibuat setelah pindah frame */
+static int s_kfType = -1, s_kfWait = 0;
+static const void *s_kfOpaque = nullptr;
+static unsigned s_kfFrame = 0, s_menuFrame = 0;
+
+static float s_nanoemZoom = 1.0f;''')
+
+_swap(_w, "            ITrack *track = tracks[i];\n            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + margin);\n            nanoemRowBackground(i, track->isSelected(), extent, rowGap);\n",
+      "            ITrack *track = tracks[i];\n            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + margin);\n"
+      "            {\n"
+      "                const float top = ImGui::GetCursorScreenPos().y - rowGap * 0.5f, y = ImGui::GetIO().MousePos.y;\n"
+      "                if (y >= top && y < top + extent + rowGap) {\n"
+      "                    touchedTrack = track;\n"
+      "                }\n"
+      "            }\n"
+      "            nanoemRowBackground(i, track->isSelected(), extent, rowGap);\n")
+_swap(_w, "    bool haveAnySelection = false, movingSelection = false;\n    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - margin);\n",
+      "    bool haveAnySelection = false, movingSelection = false;\n    ITrack *touchedTrack = nullptr;\n    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - margin);\n")
+
+_swap(_w, "    if ((!scrubbing && isMarkerWindowHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) || haveAnySelection) {\n", r'''    {
+        const ImGuiIO &io = ImGui::GetIO();
+        const float slop = extent * 0.6f;
+        const bool released = ImGui::IsWindowHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
+            !m_draggingTimelineScrollBar && io.MouseDragMaxDistanceSqr[0] < slop * slop;
+        const float position = (io.MousePos.x - originX) / step + startFrameIndex + 0.5f;
+        const unsigned touchedFrame = position > 0 ? static_cast<unsigned>(position) : 0;
+        static double lastTap = -1;
+        static ImVec2 lastPos;
+        if (released && !project->isPlaying()) {
+            {
+                const float dx = io.MousePos.x - lastPos.x, dy = io.MousePos.y - lastPos.y;
+                if (ImGui::GetTime() - lastTap < 0.45 && dx * dx + dy * dy < extent * extent * 4 && touchedTrack &&
+                    !haveAnySelection) {
+                    const ITrack *constTrack = touchedTrack;
+                    s_kfType = static_cast<int>(constTrack->type());
+                    s_kfOpaque = constTrack->opaque();
+                    s_kfFrame = touchedFrame;
+                    s_kfWait = 60;
+                    addLazyExecutionCommand(nanoem_new(LazySetFrameIndexCommand(touchedFrame)));
+                    lastTap = -1;
+                }
+                else {
+                    lastTap = ImGui::GetTime();
+                    lastPos = io.MousePos;
+                }
+            }
+        }
+        /* klik kanan: buka menu di posisi kursor */
+        if (ImGui::IsWindowHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !project->isPlaying()) {
+            s_menuFrame = touchedFrame;
+            ImGui::OpenPopup("##mt.menu");
+        }
+        /* buat keyframe setelah frame tujuan benar-benar aktif, dari pose di frame itu */
+        if (s_kfType >= 0 && !project->isPlaying() && project->currentLocalFrameIndex() == s_kfFrame) {
+            for (Project::TrackList::const_iterator it = tracks.begin(), end = tracks.end(); it != end; ++it) {
+                ITrack *track = *it;
+                const ITrack *constTrack = track;
+                if (static_cast<int>(constTrack->type()) != s_kfType || constTrack->opaque() != s_kfOpaque) {
+                    continue;
+                }
+                CommandRegistrator registrator(project);
+                Model *model = project->activeModel();
+                Motion::BoneFrameIndexSetMap bones;
+                Motion::MorphFrameIndexSetMap morphs;
+                Project::TrackList items;
+                if (constTrack->type() == ITrack::kTypeModelLabel) {
+                    items = track->children();
+                }
+                else {
+                    items.push_back(track);
+                }
+                for (Project::TrackList::const_iterator it2 = items.begin(), end2 = items.end(); it2 != end2; ++it2) {
+                    const ITrack *item = *it2;
+                    if (item->type() == ITrack::kTypeModelBone) {
+                        bones[static_cast<const nanoem_model_bone_t *>(item->opaque())].insert(s_kfFrame);
+                    }
+                    else if (item->type() == ITrack::kTypeModelMorph) {
+                        morphs[static_cast<const nanoem_model_morph_t *>(item->opaque())].insert(s_kfFrame);
+                    }
+                }
+                if (model && !bones.empty()) {
+                    registrator.registerAddBoneKeyframesCommand(bones, model, project->resolveMotion(model));
+                }
+                if (model && !morphs.empty()) {
+                    registrator.registerAddMorphKeyframesCommand(morphs, model, project->resolveMotion(model));
+                }
+                switch (constTrack->type()) {
+                case ITrack::kTypeCamera:
+                    registrator.registerAddCameraKeyframesCommandByCurrentLocalFrameIndex();
+                    break;
+                case ITrack::kTypeLight:
+                    registrator.registerAddLightKeyframesCommandByCurrentLocalFrameIndex();
+                    break;
+                case ITrack::kTypeSelfShadow:
+                    registrator.registerAddSelfShadowKeyframesCommandByCurrentLocalFrameIndex();
+                    break;
+                case ITrack::kTypeAccessory:
+                    registrator.registerAddAccessoryKeyframesCommandByCurrentLocalFrameIndex(
+                        static_cast<Accessory *>(track->opaque()));
+                    break;
+                case ITrack::kTypeModelRoot:
+                    registrator.registerAddModelKeyframesCommandByCurrentLocalFrameIndex(
+                        static_cast<Model *>(track->opaque()));
+                    break;
+                default:
+                    break;
+                }
+                break;
+            }
+            s_kfType = -1;
+        }
+        else if (s_kfType >= 0 && --s_kfWait <= 0) {
+            s_kfType = -1;
+        }
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8, ImGui::GetTextLineHeight() * 0.8f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 12));
+        if (ImGui::BeginPopup("##mt.menu")) {
+            const bool hasPicked = !project->isPlaying() && project->hasKeyframeSelection();
+            Error error;
+            ImGui::TextDisabled("Frame %u", s_menuFrame);
+            if (ImGui::MenuItem("Salin          ", nullptr, false, hasPicked)) {
+                project->copyAllSelectedKeyframes(error);
+            }
+            if (ImGui::MenuItem("Potong", nullptr, false, hasPicked)) {
+                project->copyAllSelectedKeyframes(error);
+                CommandRegistrator registrator(project);
+                registrator.registerRemoveAllSelectedKeyframesCommand();
+            }
+            if (ImGui::MenuItem("Tempel", nullptr, false,
+                    !project->isPlaying() && !project->isMotionClipboardEmpty())) {
+                project->pasteAllSelectedKeyframes(s_menuFrame, error);
+            }
+            if (ImGui::MenuItem("Hapus", nullptr, false, hasPicked)) {
+                CommandRegistrator registrator(project);
+                registrator.registerRemoveAllSelectedKeyframesCommand();
+            }
+            error.notify(project->eventPublisher());
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar(2);
+    }
+    if ((!scrubbing && isMarkerWindowHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) || haveAnySelection) {
+''')
+# klik kanan pada wajik memilih wajik itu dulu; klik kanan di area kosong mempertahankan seleksi
+_swap(_w, "    else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {\n        type = kRhombusReactionMoving;\n",
+      "    else if (ImGui::IsItemHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right)) {\n"
+      "        type = kRhombusReactionClicked;\n"
+      "    }\n"
+      "    else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {\n        type = kRhombusReactionMoving;\n")
+print("OK: timeline tahap 2")
