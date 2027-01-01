@@ -4692,9 +4692,29 @@ for _p in glob.glob("**/*.c*", recursive=True):
     if "bullet" in os.path.dirname(_p).lower() or not _p.endswith((".cc", ".cpp")):
         continue
     _s = _rd(_p)
+    # hanya file yang memakai Bullet langsung; Model.cc/Project.cc memanggil pembungkus PhysicsEngine
+    if "btBulletDynamicsCommon" not in _s and "btDiscreteDynamicsWorld" not in _s:
+        continue
     _new, _n = _call.subn(_finer, _s)
     if _n:
         _wr(_p, _new)
         _patched.append("%s (%d)" % (_p, _n))
 print("OK: physics lebih teliti di " + ", ".join(_patched) if _patched
       else "PERINGATAN: stepSimulation tidak ditemukan, physics TIDAK diubah")
+
+# Anti tembus: rigid body yang mengikuti tulang (badan, kaki, tangan) ditebalkan 10%,
+# supaya rok/jubah terdorong lebih jauh dari permukaan badan. Ubah 1.10f untuk menyetel.
+_pb = "nanoem/ext/physics_bullet.cc"
+_s = _rd(_pb)
+_old = "        const btVector3 size(toVector3(nanoemModelRigidBodyGetShapeSize(value)));\n"
+_thick = ("        btVector3 size(toVector3(nanoemModelRigidBodyGetShapeSize(value)));\n"
+          "        if (nanoemModelRigidBodyGetTransformType(value) == NANOEM_MODEL_RIGID_BODY_TRANSFORM_TYPE_FROM_BONE_TO_SIMULATION) {\n"
+          "            size.setX(size.x() * 1.10f);\n"
+          "            size.setZ(size.z() * 1.10f);\n"
+          "        }\n")
+if _s.count(_old) == 1:
+    _wr(_pb, _s.replace(_old, _thick))
+    print("OK: badan ditebalkan 10% untuk anti tembus")
+else:
+    print("PERINGATAN: createShape tidak cocok, badan TIDAK ditebalkan")
+
