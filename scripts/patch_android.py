@@ -4405,3 +4405,296 @@ for _n in ("from", "to"):
     with open(_w, "w") as f:
         f.write(_src[:_a] + _part + _src[_b:])
 print("OK: menu keyframe satu baris")
+
+
+# 41. Import audio: MP3/M4A/AAC, dan WAV besar (24/32-bit, float, >48 kHz) diubah dulu ke WAV 16-bit.
+#     Konversi dialirkan per potongan ke /sdcard/NanoEM/audio, jadi hampir tidak memakai RAM.
+_decoder = r'''
+/* ---- konversi audio ke WAV 16-bit (dipakai dialog "buka audio") ---- */
+#include <media/NdkMediaExtractor.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <vector>
+
+namespace nanoem_audio {
+static const uint64_t kMaxBytes = 256ULL * 1024 * 1024; /* kira-kira 23 menit stereo 48 kHz */
+
+struct Writer {
+    FILE *f = nullptr;
+    uint32_t channels = 0, rate = 0, outChannels = 0, step = 1;
+    uint64_t bytes = 0, frame = 0;
+    std::vector<int16_t> buf;
+    bool setup(uint32_t c, uint32_t r)
+    {
+        if (!c || !r) { return false; }
+        channels = c;
+        outChannels = c > 2 ? 2 : c;
+        step = r >= 176400 ? 4 : r >= 88200 ? 2 : 1;
+        rate = r / step;
+        return true;
+    }
+    /* bits: 8, 16, 24, 32 (integer) atau float 32 */
+    bool push(const uint8_t *p, size_t size, uint32_t bits, bool isFloat)
+    {
+        const size_t width = bits / 8, align = width * channels;
+        if (!align) { return false; }
+        buf.clear();
+        for (size_t at = 0; at + align <= size; at += align, frame++) {
+            if (frame % step) { continue; }
+            for (uint32_t c = 0; c < outChannels; c++) {
+                const uint8_t *q = p + at + c * width;
+                int v;
+                if (isFloat) {
+                    float s;
+                    memcpy(&s, q, 4);
+                    v = s >= 1.0f ? 32767 : s <= -1.0f ? -32768 : s == s ? int(s * 32767.0f) : 0;
+                }
+                else if (width == 1) { v = (int(q[0]) - 128) * 256; }
+                else { v = int16_t(q[width - 2] | (q[width - 1] << 8)); }
+                buf.push_back(int16_t(v));
+            }
+        }
+        bytes += buf.size() * 2;
+        return bytes <= kMaxBytes && fwrite(buf.data(), 2, buf.size(), f) == buf.size();
+    }
+    bool finish()
+    {
+        uint8_t h[44];
+        auto put = [&h](int at, uint32_t v, int n) { for (int i = 0; i < n; i++) { h[at + i] = uint8_t(v >> (8 * i)); } };
+        memcpy(h, "RIFF", 4); put(4, uint32_t(36 + bytes), 4); memcpy(h + 8, "WAVEfmt ", 8);
+        put(16, 16, 4); put(20, 1, 2); put(22, outChannels, 2); put(24, rate, 4);
+        put(28, rate * outChannels * 2, 4); put(32, outChannels * 2, 2); put(34, 16, 2);
+        memcpy(h + 36, "data", 4); put(40, uint32_t(bytes), 4);
+        return bytes > 0 && fseek(f, 0, SEEK_SET) == 0 && fwrite(h, 1, 44, f) == 44;
+    }
+};
+
+static uint32_t le(const uint8_t *p, int n)
+{
+    uint32_t v = 0;
+    for (int i = 0; i < n; i++) { v |= uint32_t(p[i]) << (8 * i); }
+    return v;
+}
+
+static bool fromWav(FILE *in, Writer &out)
+{
+    uint8_t h[12], c[8], fmt[40] = {};
+    if (fread(h, 1, 12, in) != 12 || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) { return false; }
+    uint32_t format = 0, bits = 0;
+    while (fread(c, 1, 8, in) == 8) {
+        uint32_t size = le(c + 4, 4);
+        if (!memcmp(c, "fmt ", 4)) {
+            const uint32_t n = size < sizeof(fmt) ? size : sizeof(fmt);
+            if (size < 16 || fread(fmt, 1, n, in) != n) { return false; }
+            format = le(fmt, 2);
+            if (format == 0xFFFE && n >= 26) { format = le(fmt + 24, 2); }
+            bits = le(fmt + 14, 2);
+            if (!out.setup(le(fmt + 2, 2), le(fmt + 4, 4))) { return false; }
+            fseek(in, long(size - n + (size & 1)), SEEK_CUR);
+        }
+        else if (!memcmp(c, "data", 4)) {
+            const bool isFloat = format == 3 && bits == 32;
+            if (!isFloat && (format != 1 || (bits != 8 && bits != 16 && bits != 24 && bits != 32))) { return false; }
+            const size_t align = size_t(bits / 8) * out.channels;
+            if (!align || align > 65536) { return false; }
+            std::vector<uint8_t> chunk(align * 4096);
+            while (size > 0) {
+                const size_t want = size < chunk.size() ? size : chunk.size();
+                const size_t got = fread(chunk.data(), 1, want, in);
+                if (got == 0) { break; }
+                if (!out.push(chunk.data(), got, bits, isFloat)) { return false; }
+                size -= uint32_t(got);
+            }
+            return true;
+        }
+        else {
+            fseek(in, long(size + (size & 1)), SEEK_CUR);
+        }
+    }
+    return false;
+}
+
+static bool fromCompressed(const char *path, Writer &out)
+{
+    const int fd = open(path, O_RDONLY);
+    if (fd < 0) { return false; }
+    struct stat st;
+    AMediaExtractor *ex = AMediaExtractor_new();
+    AMediaCodec *codec = nullptr;
+    bool ok = false;
+    if (fstat(fd, &st) == 0 && AMediaExtractor_setDataSourceFd(ex, fd, 0, st.st_size) == AMEDIA_OK) {
+        for (size_t i = 0; i < AMediaExtractor_getTrackCount(ex) && !codec; i++) {
+            AMediaFormat *format = AMediaExtractor_getTrackFormat(ex, i);
+            const char *mime = nullptr;
+            if (AMediaFormat_getString(format, "mime", &mime) && !strncmp(mime, "audio/", 6)) {
+                codec = AMediaCodec_createDecoderByType(mime);
+                if (codec && (AMediaCodec_configure(codec, format, nullptr, nullptr, 0) != AMEDIA_OK ||
+                        AMediaCodec_start(codec) != AMEDIA_OK)) {
+                    AMediaCodec_delete(codec);
+                    codec = nullptr;
+                }
+                if (codec) { AMediaExtractor_selectTrack(ex, i); }
+            }
+            AMediaFormat_delete(format);
+        }
+    }
+    if (codec) {
+        bool inputDone = false, failed = false, done = false;
+        int32_t encoding = 2; /* 2 = 16-bit, 4 = float */
+        for (int idle = 0; !done && !failed && idle < 500;) {
+            if (!inputDone) {
+                const ssize_t in = AMediaCodec_dequeueInputBuffer(codec, 5000);
+                if (in >= 0) {
+                    size_t capacity = 0;
+                    uint8_t *data = AMediaCodec_getInputBuffer(codec, in, &capacity);
+                    const ssize_t n = AMediaExtractor_readSampleData(ex, data, capacity);
+                    inputDone = n < 0;
+                    AMediaCodec_queueInputBuffer(codec, in, 0, inputDone ? 0 : n,
+                        inputDone ? 0 : AMediaExtractor_getSampleTime(ex),
+                        inputDone ? AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM : 0);
+                    if (!inputDone) { AMediaExtractor_advance(ex); }
+                }
+            }
+            AMediaCodecBufferInfo info;
+            const ssize_t o = AMediaCodec_dequeueOutputBuffer(codec, &info, 10000);
+            if (o >= 0) {
+                idle = 0;
+                if (info.size > 0) {
+                    if (!out.channels) {
+                        AMediaFormat *format = AMediaCodec_getOutputFormat(codec);
+                        int32_t c = 0, r = 0;
+                        AMediaFormat_getInt32(format, "channel-count", &c);
+                        AMediaFormat_getInt32(format, "sample-rate", &r);
+                        AMediaFormat_getInt32(format, "pcm-encoding", &encoding);
+                        AMediaFormat_delete(format);
+                        failed = !out.setup(uint32_t(c), uint32_t(r));
+                    }
+                    size_t capacity = 0;
+                    const uint8_t *data = AMediaCodec_getOutputBuffer(codec, o, &capacity);
+                    if (!failed) {
+                        failed = !out.push(data + info.offset, info.size, encoding == 4 ? 32 : 16, encoding == 4);
+                    }
+                }
+                done = (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) != 0;
+                AMediaCodec_releaseOutputBuffer(codec, o, false);
+            }
+            else {
+                idle++;
+            }
+        }
+        ok = done && !failed;
+        AMediaCodec_stop(codec);
+        AMediaCodec_delete(codec);
+    }
+    AMediaExtractor_delete(ex);
+    close(fd);
+    return ok;
+}
+} /* namespace nanoem_audio */
+
+extern "C" __attribute__((visibility("default"))) int nanoemAudioToWav(const char *source, const char *dest)
+{
+    using namespace nanoem_audio;
+    FILE *in = fopen(source, "rb");
+    if (!in) { return 0; }
+    uint8_t head[4] = {};
+    const bool isWav = fread(head, 1, 4, in) == 4 && !memcmp(head, "RIFF", 4);
+    rewind(in);
+    Writer out;
+    out.f = fopen(dest, "wb");
+    bool ok = false;
+    if (out.f) {
+        const uint8_t zero[44] = {};
+        ok = fwrite(zero, 1, 44, out.f) == 44 && (isWav ? fromWav(in, out) : fromCompressed(source, out)) && out.finish();
+        ok = fclose(out.f) == 0 && ok;
+        if (!ok) { remove(dest); }
+    }
+    fclose(in);
+    return ok ? 1 : 0;
+}
+'''
+with open("emapp/plugins/mp4/mp4.cc", "a") as f:
+    f.write(_decoder)
+
+_found = [p for p in glob.glob("emapp/src/**/*.cc", recursive=True) if 'nanoem_log_line("MODEL", pickedPath.c_str());' in _rd(p)]
+assert len(_found) == 1, "Dialog file Android tidak ditemukan"
+_fb = _found[0]
+_one(_fb, 'const std::string allowed = std::string(";") + g_nanoemDialogExt + ";";',
+    'std::string allowed = std::string(";") + g_nanoemDialogExt + ";";\n'
+    '                if (g_nanoemDialogType == static_cast<int>(IFileManager::kDialogTypeOpenAudioFile)) {\n'
+    '                    allowed += "mp3;m4a;aac;";\n'
+    '                }')
+_one(_fb, 'const URI fileURI(URI::createFromFilePath(pickedPath.c_str()));', r'''if (pickedType == static_cast<int>(IFileManager::kDialogTypeOpenAudioFile)) {
+                void *lib = dlopen("libplugin_mp4.so", RTLD_NOW);
+                if (!lib) { lib = dlopen("plugin_mp4.so", RTLD_NOW); }
+                typedef int (*Convert)(const char *, const char *);
+                const Convert convert = lib ? reinterpret_cast<Convert>(dlsym(lib, "nanoemAudioToWav")) : nullptr;
+                const size_t slash = pickedPath.find_last_of('/');
+                std::string name = pickedPath.substr(slash + 1);
+                const size_t dot = name.find_last_of('.');
+                std::string ext = dot == std::string::npos ? "" : name.substr(dot + 1);
+                for (size_t i = 0; i < ext.size(); i++) { ext[i] = static_cast<char>(::tolower(static_cast<unsigned char>(ext[i]))); }
+                bool needed = ext != "wav";
+                if (!needed) {
+                    /* WAV PCM 16-bit mono/stereo sampai 48 kHz dipakai langsung */
+                    unsigned char h[36] = {};
+                    if (FILE *f = fopen(pickedPath.c_str(), "rb")) {
+                        const size_t n = fread(h, 1, sizeof(h), f);
+                        fclose(f);
+                        needed = n == sizeof(h) && !memcmp(h + 12, "fmt ", 4) &&
+                            (h[20] != 1 || h[34] != 16 || h[22] > 2 || (h[24] | (h[25] << 8) | (h[26] << 16)) > 48000);
+                    }
+                }
+                if (needed && convert) {
+                    ::mkdir("/sdcard/NanoEM/audio", 0775);
+                    const std::string cached = "/sdcard/NanoEM/audio/" + name.substr(0, dot) + "_" + ext + "_16bit.wav";
+                    nanoem_log_line("AUDIO_CONVERT", pickedPath.c_str());
+                    if (convert(pickedPath.c_str(), cached.c_str())) { pickedPath = cached; }
+                    else { nanoem_log_line("AUDIO_CONVERT_ERR", pickedPath.c_str()); }
+                }
+                else if (needed) {
+                    nanoem_log_line("AUDIO_CONVERT_ERR", "konverter tidak bisa dimuat");
+                }
+            }
+            const URI fileURI(URI::createFromFilePath(pickedPath.c_str()));''')
+_wr(_fb, '#include <dlfcn.h>\n#include <sys/stat.h>\n' + _rd(_fb))
+print("OK: import MP3/M4A/AAC dan WAV besar terpasang")
+
+
+# 42. Physics lebih teliti: langkah internal maksimal 1/120 detik dan iterasi solver minimal 20,
+#     supaya rok/jubah tidak mudah ditembus kaki/tangan (beban physics jadi lebih berat).
+import re
+
+def _split_args(text):
+    args, depth, last = [], 0, 0
+    for i, ch in enumerate(text):
+        depth += (ch in "([{") - (ch in ")]}")
+        if ch == "," and depth == 0:
+            args.append(text[last:i].strip())
+            last = i + 1
+    args.append(text[last:].strip())
+    return args
+
+def _finer(m):
+    indent, obj, op, args = m.group(1), m.group(2), m.group(3), _split_args(m.group(4))
+    fixed = args[2] if len(args) > 2 else "btScalar(1.0 / 60.0)"
+    return ("%s%s%sgetSolverInfo().m_numIterations = btMax(%s%sgetSolverInfo().m_numIterations, 20);\n"
+            "%s%s%sstepSimulation(%s, 16, btMin(btScalar(%s), btScalar(1.0 / 120.0)));"
+            % (indent, obj, op, obj, op, indent, obj, op, args[0], fixed))
+
+_call = re.compile(r"^([ \t]*)([\w>.\-]+?)(->|\.)stepSimulation\(([^;]*)\);", re.M)
+_patched = []
+for _p in glob.glob("**/*.c*", recursive=True):
+    if "bullet" in os.path.dirname(_p).lower() or not _p.endswith((".cc", ".cpp")):
+        continue
+    _s = _rd(_p)
+    _new, _n = _call.subn(_finer, _s)
+    if _n:
+        _wr(_p, _new)
+        _patched.append("%s (%d)" % (_p, _n))
+print("OK: physics lebih teliti di " + ", ".join(_patched) if _patched
+      else "PERINGATAN: stepSimulation tidak ditemukan, physics TIDAK diubah")
