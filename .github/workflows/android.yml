@@ -104,7 +104,9 @@ jobs:
           cmake --install build-deps/bullet3
 
       - name: Patch kode untuk Android runtime, Winlator input & tekstur
-        run: python3 scripts/patch_android.py
+        run: |
+             python3 scripts/patch_android.py
+             python3 scripts/patch_bone_panel.py
 
       - name: Kumpulkan source (setelah patch) untuk diperiksa
         run: zip -qr source-cek.zip sapp emapp/src emapp/include -x '*/protoc/*'
