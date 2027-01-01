@@ -953,7 +953,17 @@ browser = r"""    if (g_nanoemDialogType >= 0) {
     }
 """
 loader = r"""
-        if (pickedType >= 0 && project) {
+        if (pickedType == static_cast<int>(IFileManager::kDialogTypeOpenProject) && project) {
+            /* Open Project wajib lewat BaseApplicationService::loadFromFile (pesan LOAD_FILE):
+               di sana dibuat Project baru dan project lama dihapus. Memuat langsung ke project
+               yang aktif membuat asset lama dan baru tercampur. */
+            nanoem_log_line("OPEN_PROJECT", pickedPath.c_str());
+            if (BaseApplicationClient *client = m_applicationPtr->menubarApplicationClient()) {
+                client->sendLoadFileMessage(URI::createFromFilePath(pickedPath.c_str()),
+                    static_cast<nanoem_u32_t>(pickedType));
+            }
+        }
+        else if (pickedType >= 0 && project) {
             nanoem_log_line("MODEL", pickedPath.c_str());
             Error error;
             const URI fileURI(URI::createFromFilePath(pickedPath.c_str()));
@@ -972,7 +982,7 @@ ui = ui[:i] + "{\n" + browser + "}\n        " + ui[i:]
 end = "m_applicationPtr->endDefaultPass();"
 i = ui.index(end, i + len(browser)) + len(end)
 ui = ui[:i] + loader + ui[i:]
-includes = "#include <algorithm>\n#include <cctype>\n#include <cstdio>\n#include <cstring>\n#include <string>\n#include <vector>\n#include <dirent.h>\n"
+includes = "#include \"emapp/BaseApplicationClient.h\"\n#include <algorithm>\n#include <cctype>\n#include <cstdio>\n#include <cstring>\n#include <string>\n#include <vector>\n#include <dirent.h>\n"
 i = ui.index("#include ")
 ui = ui[:i] + includes + ui[i:]
 i = ui.index("\nnamespace ")
