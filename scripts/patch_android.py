@@ -3983,3 +3983,225 @@ _swap(_w, "    else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMou
       "    }\n"
       "    else if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {\n        type = kRhombusReactionMoving;\n")
 print("OK: timeline tahap 2")
+
+
+# 38. Timeline tahap 3: Timeline Audio jadi satu dengan timeline, di bawah baris objek dan sejajar dengan frame
+_w = "emapp/src/internal/ImGuiWindow.cc"
+_swap(_w, "static float s_mtOriginX = 0, s_mtStep = 0;\nstatic unsigned s_mtStart = 0;\n",
+      "static float s_mtOriginX = 0, s_mtStep = 0;\nstatic unsigned s_mtStart = 0;\n"
+      "namespace {\n"
+      "static float tlPanelHeight();\n"
+      "static int64_t tlDraw(Project *project, float labelWidth);\n"
+      "} /* namespace anonymous */\n")
+# zoom bisa diperkecil supaya audio terlihat lebih panjang; wajik tetap kelihatan
+_swap(_w, "(s_nanoemZoom < 0.3f ? 0.3f : s_nanoemZoom)", "(s_nanoemZoom < 0.15f ? 0.15f : s_nanoemZoom)")
+_swap(_w, "    radius = glm::min(radius, s_nanoemCellWidth * 0.5f);\n",
+      "    radius = glm::max(glm::min(radius, s_nanoemCellWidth * 0.5f), 4.0f);\n")
+
+# sisakan tempat di bawah baris objek, lalu gambar audio di sana
+_swap(_w, "        const nanoem_f32_t tracksHeight = ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4;\n",
+      "        const nanoem_f32_t tracksHeight = glm::max(\n"
+      "            ImGui::GetContentRegionAvail().y - ImGui::GetFrameHeightWithSpacing() * 4 - tlPanelHeight(),\n"
+      "            ImGui::GetFrameHeightWithSpacing() * 3);\n")
+_swap(_w, "        drawAllMarkersPanel(ImVec2(ImGui::GetContentRegionAvail().x, tracksHeight), tracks, numVisibleMarkers, project);\n",
+      "        drawAllMarkersPanel(ImVec2(ImGui::GetContentRegionAvail().x, tracksHeight), tracks, numVisibleMarkers, project);\n"
+      "        const int64_t audioSeek = tlDraw(project, tracksWidth);\n"
+      "        if (audioSeek >= 0) {\n"
+      "            frameIndex = static_cast<nanoem_frame_index_t>(audioSeek);\n"
+      "            frameIndexChanged = true;\n"
+      "        }\n")
+_swap(_w, "    const int64_t audioSeek = tlDraw(project);\n    if (audioSeek >= 0) {\n        addLazyExecutionCommand(nanoem_new(LazySetFrameIndexCommand(static_cast<nanoem_u32_t>(audioSeek))));\n    }\n", "")
+
+with open(_w) as f:
+    _src = f.read()
+_i = _src.index("static int64_t tlDraw(Project *project)\n{\n")
+_j = _src.index("} /* namespace anonymous */", _i)
+_src = _src[:_i] + r'''static bool s_tlOpen = true;
+
+static int tlLanes()
+{
+    int lanes = 2; /* selalu ada satu jalur kosong untuk tujuan geser */
+    for (const TlClip &c : s_tl.clips) { lanes = std::max(lanes, c.track + 2); }
+    return std::min(lanes, 4);
+}
+
+static float tlPanelHeight()
+{
+    const float row = ImGui::GetFrameHeightWithSpacing();
+    return s_tlOpen ? row * 2 + tlLanes() * ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y : row;
+}
+
+static int64_t tlDraw(Project *project, float labelWidth)
+{
+    const bool playing = project->isPlaying();
+    if (!playing) { tlSync(project); }
+    int64_t seekTo = -1;
+    const ImGuiIO &io = ImGui::GetIO();
+    const uint32_t frame = project->currentLocalFrameIndex();
+    const double head = frame / 30.0;
+    bool changed = false;
+    if (ImGui::Button(s_tlOpen ? "Audio [-]###tl.open" : "Audio [+]###tl.open")) { s_tlOpen = !s_tlOpen; }
+    ImGui::SameLine();
+    if (ImGui::Button("Zoom -")) { s_nanoemZoom = std::max(0.15f, s_nanoemZoom / 1.4f); }
+    ImGui::SameLine();
+    if (ImGui::Button("Zoom +")) { s_nanoemZoom = std::min(4.0f, s_nanoemZoom * 1.4f); }
+    ImGui::SameLine();
+    if (s_tl.a >= 0 && s_tl.b >= 0) {
+        const int n = std::abs(s_tl.b - s_tl.a);
+        ImGui::Text("A-B: %d frame (%.2f dtk)", n, n / 30.0);
+    }
+    else {
+        ImGui::Text("%.2f dtk", head);
+    }
+    if (!s_tlOpen) { return seekTo; }
+
+    if (ImGui::SmallButton("Marker")) {
+        auto it = std::find(s_tl.markers.begin(), s_tl.markers.end(), frame);
+        if (it == s_tl.markers.end()) { s_tl.markers.push_back(frame); } else { s_tl.markers.erase(it); }
+        if (!s_tl.sources.empty()) { tlStore(true); }
+    }
+    ImGui::SameLine(); if (ImGui::SmallButton("A")) { s_tl.a = int(frame); }
+    ImGui::SameLine(); if (ImGui::SmallButton("B")) { s_tl.b = int(frame); }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("A-B>From/To") && s_tl.a >= 0 && s_tl.b >= 0 && s_tl.a != s_tl.b) {
+        TimelineSegment segment(project->playingSegment());
+        segment.m_from = std::min(s_tl.a, s_tl.b);
+        segment.m_to = std::max(s_tl.a, s_tl.b);
+        segment.m_enableFrom = segment.m_enableTo = true;
+        project->setPlayingSegment(segment);
+    }
+    ImGui::SameLine(); if (ImGui::SmallButton("Potong") && !playing) { tlCut(head); changed = true; }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Hapus") && !playing && s_tl.selected >= 0 && s_tl.selected < int(s_tl.clips.size())) {
+        s_tl.clips.erase(s_tl.clips.begin() + s_tl.selected);
+        s_tl.selected = -1;
+        changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton(s_tl.append ? "Batal###tl.add" : "+Audio###tl.add") && !playing) {
+        s_tl.append = !s_tl.append;
+        if (s_tl.append) {
+            project->eventPublisher()->publishQueryOpenSingleFileDialogEvent(
+                IFileManager::kDialogTypeOpenAudioFile, BaseAudioPlayer::loadableExtensions());
+        }
+    }
+
+    const int lanes = tlLanes();
+    const float lane = ImGui::GetFrameHeight(), height = lane * lanes;
+    const ImVec2 start = ImGui::GetCursorScreenPos();
+    const float full = ImGui::GetContentRegionAvail().x, width = std::max(full - labelWidth, 50.0f);
+    /* kolom kiri: nama jalur sekaligus volume */
+    for (int t = 0; t < lanes; t++) {
+        char id[16], format[16];
+        snprintf(id, sizeof(id), "##tlv%d", t);
+        snprintf(format, sizeof(format), "V%d  %%.2f", t + 1);
+        ImGui::SetCursorScreenPos(ImVec2(start.x, start.y + t * lane));
+        ImGui::PushItemWidth(labelWidth - 4);
+        ImGui::DragFloat(id, &s_tl.volume[t], 0.01f, 0.0f, 1.5f, format);
+        if (ImGui::IsItemDeactivatedAfterEdit() && !playing) { changed = true; }
+        ImGui::PopItemWidth();
+    }
+    /* jalur audio memakai skala dan posisi frame yang sama dengan grid keyframe di atasnya */
+    const ImVec2 origin(start.x + labelWidth, start.y), corner(origin.x + width, origin.y + height);
+    ImGui::SetCursorScreenPos(origin);
+    ImGui::InvisibleButton("##tlcanvas", ImVec2(width, height));
+    const bool activated = ImGui::IsItemActivated(), active = ImGui::IsItemActive();
+    if (ImGui::IsItemHovered()) { nanoemTimelineWheel(); }
+    const double zoom = s_mtStep > 0 ? s_mtStep * 30.0 : 60.0, view = s_mtStart / 30.0;
+    auto x = [&](double sec) { return s_mtOriginX + float((sec - view) * zoom); };
+    const double mouse = view + (io.MousePos.x - s_mtOriginX) / zoom;
+    const int mouseTrack = std::max(0, std::min(lanes - 1, int((io.MousePos.y - origin.y) / lane)));
+    if (activated && !playing) {
+        s_tl.selected = -1;
+        s_tl.drag = 0;
+        for (int i = int(s_tl.clips.size()) - 1; i >= 0; i--) {
+            const TlClip &c = s_tl.clips[i];
+            if (c.track == mouseTrack && io.MousePos.x >= x(c.start) && io.MousePos.x <= x(c.start + c.length)) {
+                const float edge = std::min(24.0f, float(c.length * zoom) / 4);
+                s_tl.selected = i;
+                s_tl.drag = io.MousePos.x < x(c.start) + edge ? 3 : io.MousePos.x > x(c.start + c.length) - edge ? 4 : 2;
+                s_tl.dragOffset = mouse - (s_tl.drag == 4 ? c.start + c.length : c.start);
+                break;
+            }
+        }
+        if (s_tl.selected < 0) {
+            /* area kosong: pindah frame; tampilan dikunci dan geseran dilanjutkan oleh grid */
+            const uint32_t target = uint32_t(std::max(0.0, mouse * 30 + 0.5));
+            s_nanoemScrub = true;
+            s_nanoemScrubStart = s_mtStart;
+            s_nanoemScrubLast = target;
+            if (target != frame) { seekTo = target; }
+        }
+    }
+    else if (active && s_tl.drag > 1 && s_tl.selected >= 0 && s_tl.selected < int(s_tl.clips.size()) &&
+        ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        TlClip &c = s_tl.clips[s_tl.selected];
+        double at = mouse - s_tl.dragOffset;
+        /* menempel ke marker dan garis hijau */
+        if (std::abs(at - head) * zoom < 10) { at = head; }
+        for (uint32_t m : s_tl.markers) {
+            if (std::abs(at - m / 30.0) * zoom < 10) { at = m / 30.0; }
+        }
+        const double total = tlSeconds(s_tl.sources[c.source]);
+        if (s_tl.drag == 2) {
+            c.start = std::max(0.0, at);
+            c.track = mouseTrack;
+        }
+        else if (s_tl.drag == 3) {
+            const double d = std::max(std::max(-c.in, -c.start), std::min(at - c.start, c.length - 0.05));
+            c.start += d; c.in += d; c.length -= d;
+        }
+        else {
+            c.length = std::max(0.05, std::min(at - c.start, total - c.in));
+        }
+    }
+    if (ImGui::IsItemDeactivated()) {
+        if (s_tl.drag > 1 && !playing) { changed = true; }
+        s_tl.drag = 0;
+    }
+
+    ImDrawList *list = ImGui::GetWindowDrawList();
+    list->PushClipRect(origin, corner, true);
+    for (int t = 0; t < lanes; t++) {
+        list->AddRectFilled(ImVec2(origin.x, origin.y + t * lane), ImVec2(corner.x, origin.y + (t + 1) * lane),
+            t % 2 ? IM_COL32(40, 43, 50, 255) : IM_COL32(30, 32, 38, 255));
+    }
+    if (s_tl.a >= 0 && s_tl.b >= 0) {
+        list->AddRectFilled(ImVec2(x(std::min(s_tl.a, s_tl.b) / 30.0), origin.y),
+            ImVec2(x(std::max(s_tl.a, s_tl.b) / 30.0), corner.y), IM_COL32(80, 140, 255, 50));
+    }
+    static const ImU32 colors[4] = { IM_COL32(60, 150, 110, 255), IM_COL32(70, 120, 200, 255),
+        IM_COL32(180, 110, 60, 255), IM_COL32(140, 90, 180, 255) };
+    for (int i = 0; i < int(s_tl.clips.size()); i++) {
+        const TlClip &c = s_tl.clips[i];
+        const float top = origin.y + c.track * lane + 2, bottom = top + lane - 4, mid = (top + bottom) / 2;
+        const float left = x(c.start), right = x(c.start + c.length);
+        list->AddRectFilled(ImVec2(left, top), ImVec2(right, bottom), colors[c.track], 4);
+        const std::vector<int16_t> &peaks = s_tl.sources[c.source].peaks;
+        for (float px = std::max(left, origin.x); px < std::min(right, corner.x); px += 2) {
+            const size_t p = size_t(std::max(0.0, (c.in + (px - left) / zoom) * s_tl.rate / 512));
+            if (p < peaks.size()) {
+                const float h = peaks[p] / 32768.0f * (bottom - top) * 0.5f;
+                list->AddLine(ImVec2(px, mid - h), ImVec2(px, mid + h + 1), IM_COL32(255, 255, 255, 210));
+            }
+        }
+        if (i == s_tl.selected) {
+            list->AddRect(ImVec2(left, top), ImVec2(right, bottom), IM_COL32(255, 220, 60, 255), 4, 0, 3);
+        }
+    }
+    for (uint32_t m : s_tl.markers) {
+        list->AddLine(ImVec2(x(m / 30.0), origin.y), ImVec2(x(m / 30.0), corner.y), IM_COL32(255, 190, 40, 255), 2);
+    }
+    list->AddLine(ImVec2(x(head), origin.y), ImVec2(x(head), corner.y), IM_COL32(0, 255, 0, 255), 2);
+    list->PopClipRect();
+    ImGui::SetCursorScreenPos(ImVec2(start.x, corner.y + ImGui::GetStyle().ItemSpacing.y));
+    if (changed && !playing && !s_tl.sources.empty()) {
+        tlApply(project, true);
+        seekTo = frame;
+    }
+    return seekTo;
+}
+''' + _src[_j:]
+with open(_w, "w") as f:
+    f.write(_src)
+print("OK: timeline tahap 3")
