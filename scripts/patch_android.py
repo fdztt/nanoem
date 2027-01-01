@@ -3211,3 +3211,380 @@ _swap(_hdr, "    void addExportImageDialog(Project *project);\n",
       "    void addExportImageDialog(Project *project);\n"
       "#if defined(__ANDROID__)\n    bool keepsPose() const NANOEM_DECL_OVERRIDE { return true; }\n#endif\n")
 print("OK: ekspor gambar memakai pose yang terlihat")
+
+# 33. Timeline Audio ala Mine-imator: penggaris frame/detik, marker, seleksi A-B, gelombang suara,
+#     geser/potong/pangkas/hapus klip, 4 track, dan warna keyframe per jenis lajur.
+_tlcpp = r'''/* ---- Timeline Audio ala Mine-imator (Android) ---- */
+namespace {
+struct TlSource { std::vector<int16_t> pcm; std::vector<int16_t> peaks; }; /* interleaved; puncak tiap 512 frame */
+struct TlClip { int32_t source, track; double start, in, length; };
+struct TlState {
+    std::vector<TlSource> sources; std::vector<TlClip> clips; std::vector<uint32_t> markers;
+    float volume[4] = { 1, 1, 1, 1 };
+    uint32_t rate = 48000, channels = 2;
+    uint64_t installed = 0, key = 0;
+    bool append = false;
+    int selected = -1, drag = 0; /* 1=geser garis, 2=geser klip, 3=pangkas kiri, 4=pangkas kanan */
+    double dragOffset = 0, viewStart = 0;
+    float zoom = 60; /* piksel per detik */
+    int a = -1, b = -1;
+    URI uri;
+} s_tl;
+
+static uint64_t tlHash(const uint8_t *p, size_t n)
+{
+    uint64_t h = 1469598103934665603ULL ^ n;
+    const size_t step = n / 4096 + 1;
+    for (size_t i = 0; i < n; i += step) { h = (h ^ p[i]) * 1099511628211ULL; }
+    return n ? h : 0;
+}
+static double tlSeconds(const TlSource &s) { return double(s.pcm.size() / s_tl.channels) / s_tl.rate; }
+static void tlPeaks(TlSource &s)
+{
+    s.peaks.clear();
+    const size_t block = 512 * s_tl.channels;
+    for (size_t i = 0; i < s.pcm.size(); i += block) {
+        int peak = 0;
+        for (size_t j = i; j < s.pcm.size() && j < i + block; j++) { peak = std::max(peak, std::abs(int(s.pcm[j]))); }
+        s.peaks.push_back(int16_t(std::min(peak, 32767)));
+    }
+}
+/* ubah PCM 8/16/24/32-bit ke 16-bit dengan rate dan channel dasar */
+static TlSource tlConvert(const uint8_t *p, size_t n, uint32_t bits, uint32_t channels, uint32_t rate)
+{
+    TlSource out;
+    const size_t bytes = bits / 8;
+    if (!bytes || !channels || !rate) { return out; }
+    const size_t frames = n / (bytes * channels), count = size_t(double(frames) * s_tl.rate / rate);
+    out.pcm.resize(count * s_tl.channels);
+    for (size_t i = 0; i < count; i++) {
+        const size_t f = std::min(size_t(double(i) * rate / s_tl.rate), frames - 1);
+        for (uint32_t c = 0; c < s_tl.channels; c++) {
+            const uint8_t *q = p + (f * channels + std::min(c, channels - 1)) * bytes;
+            out.pcm[i * s_tl.channels + c] =
+                bytes == 1 ? int16_t((int(q[0]) - 128) * 256) : int16_t(q[bytes - 2] | (q[bytes - 1] << 8));
+        }
+    }
+    tlPeaks(out);
+    return out;
+}
+static std::string tlPath()
+{
+    char path[128];
+    snprintf(path, sizeof(path), "/sdcard/NanoEM/timeline/%016llx.tla", static_cast<unsigned long long>(s_tl.key));
+    return path;
+}
+template <typename T> static bool tlIO(FILE *f, T *p, size_t n, bool write)
+{
+    return (write ? fwrite(p, sizeof(T), n, f) : fread(p, sizeof(T), n, f)) == n;
+}
+template <typename T> static bool tlVector(FILE *f, std::vector<T> &v, bool write)
+{
+    uint32_t n = uint32_t(v.size());
+    if (!tlIO(f, &n, 1, write) || n > 100000000u) { return false; }
+    v.resize(n);
+    return n == 0 || tlIO(f, v.data(), n, write);
+}
+static bool tlStore(bool write)
+{
+    if (write) { mkdir("/sdcard/NanoEM", 0775); mkdir("/sdcard/NanoEM/timeline", 0775); }
+    FILE *f = fopen(tlPath().c_str(), write ? "wb" : "rb");
+    if (!f) { return false; }
+    uint32_t n = uint32_t(s_tl.sources.size());
+    bool ok = tlIO(f, &s_tl.rate, 1, write) && tlIO(f, &s_tl.channels, 1, write) && tlIO(f, s_tl.volume, 4, write) &&
+        tlVector(f, s_tl.clips, write) && tlVector(f, s_tl.markers, write) && tlIO(f, &n, 1, write) && n < 64;
+    if (ok) { s_tl.sources.resize(n); }
+    for (uint32_t i = 0; ok && i < n; i++) {
+        ok = tlVector(f, s_tl.sources[i].pcm, write);
+        if (ok && !write) { tlPeaks(s_tl.sources[i]); }
+    }
+    for (const TlClip &c : s_tl.clips) {
+        ok = ok && c.source >= 0 && c.source < int(n) && c.track >= 0 && c.track < 4;
+    }
+    fclose(f);
+    return ok;
+}
+/* campur semua klip jadi satu suara, lalu pasang ke pemutar (dipakai Play dan ekspor video) */
+static void tlApply(Project *project, bool save)
+{
+    IAudioPlayer *player = project->audioPlayer();
+    double end = 0.1;
+    for (const TlClip &c : s_tl.clips) { end = std::max(end, c.start + c.length); }
+    const size_t total = size_t(end * s_tl.rate) * s_tl.channels;
+    ByteArray bytes(total * 2);
+    memset(bytes.data(), 0, total * 2);
+    int16_t *out = reinterpret_cast<int16_t *>(bytes.data());
+    for (const TlClip &c : s_tl.clips) {
+        const std::vector<int16_t> &pcm = s_tl.sources[c.source].pcm;
+        const size_t from = size_t(c.in * s_tl.rate) * s_tl.channels, to = size_t(c.start * s_tl.rate) * s_tl.channels,
+                     count = size_t(c.length * s_tl.rate) * s_tl.channels;
+        for (size_t i = 0; i < count && from + i < pcm.size() && to + i < total; i++) {
+            const int v = out[to + i] + int(pcm[from + i] * s_tl.volume[c.track]);
+            out[to + i] = int16_t(std::max(-32768, std::min(32767, v)));
+        }
+    }
+    IAudioPlayer::WAVDescription desc;
+    BaseAudioPlayer::initializeDescription(16, s_tl.channels, s_tl.rate, bytes.size(), desc);
+    Error error;
+    if (player->load(bytes, desc, error)) {
+        player->setFileURI(s_tl.uri);
+        project->setBaseDuration(player);
+        s_tl.installed = tlHash(player->linearPCMSamples()->data(), player->linearPCMSamples()->size());
+        if (save) { tlStore(true); }
+    }
+}
+/* deteksi audio yang baru dimuat lewat menu / tombol + Audio */
+static void tlSync(Project *project)
+{
+    IAudioPlayer *player = project->audioPlayer();
+    const ByteArray *samples = player->linearPCMSamples();
+    const uint64_t hash = samples && player->isLoaded() ? tlHash(samples->data(), samples->size()) : 0;
+    if (hash == s_tl.installed) { return; }
+    s_tl.installed = hash;
+    s_tl.selected = -1;
+    s_tl.drag = 0;
+    if (!hash) { s_tl.sources.clear(); s_tl.clips.clear(); s_tl.markers.clear(); s_tl.append = false; return; }
+    if (s_tl.append && !s_tl.sources.empty()) {
+        s_tl.append = false;
+        s_tl.sources.push_back(tlConvert(samples->data(), samples->size(), player->bitsPerSample(),
+            player->numChannels(), player->sampleRate()));
+        int track = 0;
+        for (const TlClip &c : s_tl.clips) { track = std::max(track, std::min(c.track + 1, 3)); }
+        s_tl.clips.push_back({ int32_t(s_tl.sources.size() - 1), track, project->currentLocalFrameIndex() / 30.0, 0,
+            tlSeconds(s_tl.sources.back()) });
+        tlApply(project, true);
+        return;
+    }
+    s_tl.append = false;
+    s_tl.key = hash;
+    s_tl.uri = player->fileURI();
+    s_tl.sources.clear(); s_tl.clips.clear(); s_tl.markers.clear();
+    for (float &v : s_tl.volume) { v = 1; }
+    if (tlStore(false)) { tlApply(project, false); return; }
+    s_tl.clips.clear(); s_tl.markers.clear(); s_tl.sources.clear();
+    s_tl.rate = player->sampleRate();
+    s_tl.channels = player->numChannels();
+    s_tl.sources.push_back(tlConvert(samples->data(), samples->size(), player->bitsPerSample(), s_tl.channels, s_tl.rate));
+    s_tl.clips.push_back({ 0, 0, 0, 0, tlSeconds(s_tl.sources[0]) });
+}
+static void tlCut(double at)
+{
+    const size_t n = s_tl.clips.size();
+    for (size_t i = 0; i < n; i++) {
+        TlClip c = s_tl.clips[i];
+        if ((s_tl.selected >= 0 && int(i) != s_tl.selected) || at <= c.start + 0.02 || at >= c.start + c.length - 0.02) {
+            continue;
+        }
+        const double left = at - c.start;
+        s_tl.clips[i].length = left;
+        c.start = at; c.in += left; c.length -= left;
+        s_tl.clips.push_back(c);
+    }
+}
+/* mengembalikan nomor frame tujuan kalau garis hijau digeser, selain itu -1 */
+static int64_t tlDraw(Project *project)
+{
+    const bool playing = project->isPlaying();
+    if (!playing) { tlSync(project); }
+    int64_t seekTo = -1;
+    const ImGuiIO &io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(8, io.DisplaySize.y * 0.4f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x * 0.75f, io.DisplaySize.y * 0.5f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+    if (!ImGui::Begin("Timeline Audio", nullptr, ImGuiWindowFlags_NoScrollWithMouse)) {
+        ImGui::End();
+        return seekTo;
+    }
+    const uint32_t frame = project->currentLocalFrameIndex();
+    const double head = frame / 30.0;
+    bool changed = false;
+    if (ImGui::Button("Marker")) {
+        auto it = std::find(s_tl.markers.begin(), s_tl.markers.end(), frame);
+        if (it == s_tl.markers.end()) { s_tl.markers.push_back(frame); } else { s_tl.markers.erase(it); }
+        if (!s_tl.sources.empty()) { tlStore(true); }
+    }
+    ImGui::SameLine(); if (ImGui::Button("A")) { s_tl.a = int(frame); }
+    ImGui::SameLine(); if (ImGui::Button("B")) { s_tl.b = int(frame); }
+    ImGui::SameLine();
+    if (ImGui::Button("A-B ke From/To") && s_tl.a >= 0 && s_tl.b >= 0 && s_tl.a != s_tl.b) {
+        TimelineSegment segment(project->playingSegment());
+        segment.m_from = std::min(s_tl.a, s_tl.b);
+        segment.m_to = std::max(s_tl.a, s_tl.b);
+        project->setPlayingSegment(segment);
+    }
+    ImGui::SameLine(); if (ImGui::Button("Potong") && !playing) { tlCut(head); changed = true; }
+    ImGui::SameLine();
+    if (ImGui::Button("Hapus") && !playing && s_tl.selected >= 0 && s_tl.selected < int(s_tl.clips.size())) {
+        s_tl.clips.erase(s_tl.clips.begin() + s_tl.selected);
+        s_tl.selected = -1;
+        changed = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(s_tl.append ? "Batal tambah" : "+ Audio") && !playing) {
+        s_tl.append = !s_tl.append;
+        if (s_tl.append) {
+            project->eventPublisher()->publishQueryOpenSingleFileDialogEvent(
+                IFileManager::kDialogTypeOpenAudioFile, BaseAudioPlayer::loadableExtensions());
+        }
+    }
+    if (s_tl.a >= 0 && s_tl.b >= 0) {
+        const int n = std::abs(s_tl.b - s_tl.a);
+        ImGui::Text("Frame %u (%.2f dtk) | A-B: %d frame (%.2f dtk)", frame, head, n, n / 30.0);
+    }
+    else {
+        ImGui::Text("Frame %u (%.2f dtk)", frame, head);
+    }
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.4f);
+    ImGui::SliderFloat("Zoom", &s_tl.zoom, 8, 400, "%.0f");
+    ImGui::SameLine();
+    double end = 10;
+    for (const TlClip &c : s_tl.clips) { end = std::max(end, c.start + c.length); }
+    float view = float(s_tl.viewStart);
+    if (ImGui::SliderFloat("Geser", &view, 0, float(end), "%.1f dtk")) { s_tl.viewStart = view; }
+    for (int t = 0; t < 4; t++) {
+        char label[8];
+        snprintf(label, sizeof(label), "V%d", t + 1);
+        ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x / (4 - t) - 40);
+        if (t) { ImGui::SameLine(); }
+        ImGui::SliderFloat(label, &s_tl.volume[t], 0, 1.5f, "%.2f");
+        if (ImGui::IsItemDeactivatedAfterEdit() && !playing) { changed = true; }
+        ImGui::PopItemWidth();
+    }
+    ImGui::PopItemWidth();
+
+    const ImVec2 origin = ImGui::GetCursorScreenPos(), avail = ImGui::GetContentRegionAvail();
+    const float width = std::max(avail.x, 100.0f), height = std::max(avail.y, 120.0f);
+    const float ruler = ImGui::GetTextLineHeight() * 2.2f, lane = (height - ruler) / 4;
+    ImGui::InvisibleButton("##tlcanvas", ImVec2(width, height));
+    const bool activated = ImGui::IsItemActivated(), active = ImGui::IsItemActive();
+    if (playing && (head < s_tl.viewStart || head > s_tl.viewStart + width / s_tl.zoom * 0.9)) { s_tl.viewStart = head; }
+    auto x = [&](double sec) { return origin.x + float((sec - s_tl.viewStart) * s_tl.zoom); };
+    const double mouse = s_tl.viewStart + (io.MousePos.x - origin.x) / s_tl.zoom;
+    const int mouseTrack = std::max(0, std::min(3, int((io.MousePos.y - origin.y - ruler) / lane)));
+    if (activated && !playing) {
+        s_tl.drag = 1;
+        if (io.MousePos.y > origin.y + ruler) {
+            s_tl.selected = -1;
+            s_tl.drag = 0;
+            for (int i = int(s_tl.clips.size()) - 1; i >= 0; i--) {
+                const TlClip &c = s_tl.clips[i];
+                if (c.track == mouseTrack && io.MousePos.x >= x(c.start) && io.MousePos.x <= x(c.start + c.length)) {
+                    const float edge = std::min(24.0f, float(c.length * s_tl.zoom) / 4);
+                    s_tl.selected = i;
+                    s_tl.drag = io.MousePos.x < x(c.start) + edge ? 3 : io.MousePos.x > x(c.start + c.length) - edge ? 4 : 2;
+                    s_tl.dragOffset = mouse - (s_tl.drag == 4 ? c.start + c.length : c.start);
+                    break;
+                }
+            }
+        }
+    }
+    if (active && s_tl.drag == 1) {
+        const uint32_t target = uint32_t(std::max(0.0, mouse * 30 + 0.5));
+        if (target != frame) { seekTo = target; }
+    }
+    else if (active && s_tl.drag > 1 && s_tl.selected >= 0 && s_tl.selected < int(s_tl.clips.size()) &&
+        ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        TlClip &c = s_tl.clips[s_tl.selected];
+        double at = mouse - s_tl.dragOffset;
+        /* menempel ke marker dan garis hijau */
+        if (std::abs(at - head) * s_tl.zoom < 10) { at = head; }
+        for (uint32_t m : s_tl.markers) {
+            if (std::abs(at - m / 30.0) * s_tl.zoom < 10) { at = m / 30.0; }
+        }
+        const double total = tlSeconds(s_tl.sources[c.source]);
+        if (s_tl.drag == 2) {
+            c.start = std::max(0.0, at);
+            c.track = mouseTrack;
+        }
+        else if (s_tl.drag == 3) {
+            const double d = std::max(std::max(-c.in, -c.start), std::min(at - c.start, c.length - 0.05));
+            c.start += d; c.in += d; c.length -= d;
+        }
+        else {
+            c.length = std::max(0.05, std::min(at - c.start, total - c.in));
+        }
+    }
+    if (ImGui::IsItemDeactivated()) {
+        if (s_tl.drag > 1 && !playing) { changed = true; }
+        s_tl.drag = 0;
+    }
+
+    ImDrawList *list = ImGui::GetWindowDrawList();
+    const ImVec2 corner(origin.x + width, origin.y + height);
+    list->PushClipRect(origin, corner, true);
+    list->AddRectFilled(origin, corner, IM_COL32(30, 32, 38, 255));
+    for (int t = 0; t < 4; t += 2) {
+        list->AddRectFilled(ImVec2(origin.x, origin.y + ruler + t * lane),
+            ImVec2(corner.x, origin.y + ruler + (t + 1) * lane), IM_COL32(40, 43, 50, 255));
+    }
+    if (s_tl.a >= 0 && s_tl.b >= 0) {
+        list->AddRectFilled(ImVec2(x(std::min(s_tl.a, s_tl.b) / 30.0), origin.y),
+            ImVec2(x(std::max(s_tl.a, s_tl.b) / 30.0), corner.y), IM_COL32(80, 140, 255, 50));
+    }
+    const int step = std::max(1, int(ImGui::CalcTextSize("0000000").x / s_tl.zoom + 1));
+    for (int sec = int(s_tl.viewStart); x(sec) < corner.x; sec += 1) {
+        const bool major = sec % step == 0;
+        list->AddLine(ImVec2(x(sec), origin.y + (major ? 0 : ruler * 0.7f)), ImVec2(x(sec), origin.y + ruler),
+            IM_COL32(120, 125, 135, 255));
+        if (major) {
+            char label[32];
+            snprintf(label, sizeof(label), "%d\n%ds", sec * 30, sec);
+            list->AddText(ImVec2(x(sec) + 3, origin.y), IM_COL32(220, 220, 225, 255), label);
+        }
+    }
+    static const ImU32 colors[4] = { IM_COL32(60, 150, 110, 255), IM_COL32(70, 120, 200, 255),
+        IM_COL32(180, 110, 60, 255), IM_COL32(140, 90, 180, 255) };
+    for (int i = 0; i < int(s_tl.clips.size()); i++) {
+        const TlClip &c = s_tl.clips[i];
+        const float top = origin.y + ruler + c.track * lane + 2, bottom = top + lane - 4, mid = (top + bottom) / 2;
+        const float left = x(c.start), right = x(c.start + c.length);
+        list->AddRectFilled(ImVec2(left, top), ImVec2(right, bottom), colors[c.track], 4);
+        const std::vector<int16_t> &peaks = s_tl.sources[c.source].peaks;
+        for (float px = std::max(left, origin.x); px < std::min(right, corner.x); px += 2) {
+            const size_t p = size_t(std::max(0.0, (c.in + (px - left) / s_tl.zoom) * s_tl.rate / 512));
+            if (p < peaks.size()) {
+                const float h = peaks[p] / 32768.0f * (bottom - top) * 0.5f;
+                list->AddLine(ImVec2(px, mid - h), ImVec2(px, mid + h + 1), IM_COL32(255, 255, 255, 210));
+            }
+        }
+        if (i == s_tl.selected) {
+            list->AddRect(ImVec2(left, top), ImVec2(right, bottom), IM_COL32(255, 220, 60, 255), 4, 0, 3);
+        }
+    }
+    for (uint32_t m : s_tl.markers) {
+        list->AddLine(ImVec2(x(m / 30.0), origin.y), ImVec2(x(m / 30.0), corner.y), IM_COL32(255, 190, 40, 255), 2);
+    }
+    list->AddLine(ImVec2(x(head), origin.y), ImVec2(x(head), corner.y), IM_COL32(60, 255, 90, 255), 3);
+    list->PopClipRect();
+    if (changed && !playing && !s_tl.sources.empty()) {
+        tlApply(project, true);
+        seekTo = frame;
+    }
+    ImGui::End();
+    return seekTo;
+}
+} /* namespace anonymous */
+
+'''
+_win = "emapp/src/internal/ImGuiWindow.cc"
+with open(_win) as f:
+    _src = f.read()
+_sig = "void\nImGuiWindow::drawAllNonModalWindows(Project *project)\n{\n"
+assert _src.count(_sig) == 1, "drawAllNonModalWindows tidak ditemukan"
+_src = _src.replace(_sig, _tlcpp + _sig +
+    "    const int64_t audioSeek = tlDraw(project);\n"
+    "    if (audioSeek >= 0) {\n"
+    "        addLazyExecutionCommand(nanoem_new(LazySetFrameIndexCommand(static_cast<nanoem_u32_t>(audioSeek))));\n"
+    "    }\n")
+_inc = '#include "emapp/IAudioPlayer.h"\n'
+_src = _src.replace(_inc, _inc + '#include "emapp/BaseAudioPlayer.h"\n#include <sys/stat.h>\n', 1)
+# warna keyframe per jenis lajur
+_i = _src.index("ImGuiWindow::drawMarkerRhombus(nanoem_frame_index_t frameIndex, ITrack *track")
+_i = _src.index("\n{\n", _i) + 3
+_src = (_src[:_i] +
+    "    static const ImU32 kLaneColors[] = { IM_COL32(120, 200, 255, 255), IM_COL32(255, 205, 90, 255),\n"
+    "        IM_COL32(140, 225, 140, 255), IM_COL32(255, 140, 170, 255), IM_COL32(190, 160, 255, 255) };\n"
+    "    const ImU32 kColorRhombusDefault = kLaneColors[static_cast<unsigned>(track->type()) % 5];\n" + _src[_i:])
+with open(_win, "w") as f:
+    f.write(_src)
+print("OK: Timeline Audio ditambahkan")
