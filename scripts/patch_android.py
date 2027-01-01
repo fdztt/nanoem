@@ -3082,3 +3082,132 @@ _one("dependencies/sokol/sokol_app.h",
      "        */\n        _sapp_android_shutdown();\n        return true;\n",
      "        */\n        return true;\n")
 print("OK: tombol Kembali dimatikan")
+
+# 31. Timeline: garis hijau bisa digeser (klik-tahan), scroll mouse mengatur skala frame
+_tl = "emapp/src/internal/ImGuiWindow.cc"
+_one(_tl, "ImGuiWindow::handleRhombusButton(const char *buffer, nanoem_f32_t extent, bool enableDraggingRect) NANOEM_DECL_NOEXCEPT\n{\n",
+     "ImGuiWindow::handleRhombusButton(const char *buffer, nanoem_f32_t extent, bool enableDraggingRect) NANOEM_DECL_NOEXCEPT\n{\n"
+     "    const nanoem_f32_t cellWidth = s_nanoemCellWidth > 0 ? s_nanoemCellWidth : extent;\n")
+_one(_tl, "    if (ImGui::InvisibleButton(buffer, ImVec2(extent, extent))) {\n        type = kRhombusReactionClicked;",
+     "    if (ImGui::InvisibleButton(buffer, ImVec2(cellWidth, extent))) {\n        type = kRhombusReactionClicked;")
+_s = _rd(_tl)
+_i = _s.index("ImGuiWindow::handleRhombusButton(const char *buffer")
+_i = _s.rindex("\n\n", 0, _i) + 2
+_wr(_tl, _s[:_i] + r"""static float s_nanoemZoom = 1.0f;       /* skala horizontal timeline */
+static float s_nanoemCellWidth = 0.0f;  /* lebar satu frame (piksel) */
+static bool s_nanoemScrub = false;
+static nanoem_u32_t s_nanoemScrubStart = 0, s_nanoemScrubLast = 0;
+
+static void
+nanoemTimelineWheel()
+{
+    float wheel = ImGui::GetIO().MouseWheel;
+    if (wheel != 0.0f) {
+        wheel = wheel > 3.0f ? 3.0f : (wheel < -3.0f ? -3.0f : wheel);
+        s_nanoemZoom *= powf(1.15f, wheel);
+        s_nanoemZoom = s_nanoemZoom > 4.0f ? 4.0f : (s_nanoemZoom < 0.3f ? 0.3f : s_nanoemZoom);
+    }
+}
+
+""" + _s[_i:])
+
+# jumlah frame yang terlihat mengikuti skala
+_one(_tl, "        (ImGui::GetTextLineHeight());\n    numVisibleMarkers = nanoem_u32_t(numVisibleMarkersWidth) - 1;\n",
+     "        (ImGui::GetTextLineHeight() * s_nanoemZoom);\n    numVisibleMarkers = glm::max(nanoem_u32_t(numVisibleMarkersWidth), nanoem_u32_t(3)) - 1;\n")
+_one(_tl, "        ImVec2(ImGui::GetContentRegionAvail().x, histogramHeight));\n}\n",
+     "        ImVec2(ImGui::GetContentRegionAvail().x, histogramHeight));\n"
+     "    if (ImGui::IsItemHovered()) {\n        nanoemTimelineWheel();\n    }\n}\n")
+_one(_tl, 'ImGui::BeginChild("timeline", ImVec2(timelineWidth, viewportHeight), true);',
+     'ImGui::BeginChild("timeline", ImVec2(timelineWidth, viewportHeight), true, ImGuiWindowFlags_NoScrollWithMouse);')
+_one(_tl, '    ImGui::BeginChild("markers", panelSize, true);\n',
+     '    ImGui::BeginChild("markers", panelSize, true, ImGuiWindowFlags_NoScrollWithMouse);\n'
+     '    if (ImGui::IsWindowHovered()) {\n        nanoemTimelineWheel();\n    }\n')
+_one(_tl, "    const nanoem_f32_t lineWidth = 1.0f * deviceScaleRatio;\n    for (nanoem_u32_t i = startFrameIndex;",
+     "    const nanoem_f32_t lineWidth = 1.0f * deviceScaleRatio;\n"
+     "    s_nanoemCellWidth = extent * s_nanoemZoom;\n"
+     "    const nanoem_f32_t step = s_nanoemCellWidth + deviceScaleRatio;\n"
+     "    const nanoem_f32_t originX = ImGui::GetCursorScreenPos().x + s_nanoemCellWidth * 0.5f;\n"
+     "    if (s_nanoemScrub) {\n"
+     "        startFrameIndex = s_nanoemScrubStart;\n"
+     "        endFrameIndex = startFrameIndex + numVisibleMarkers;\n"
+     "    }\n"
+     "    for (nanoem_u32_t i = startFrameIndex;")
+_one(_tl, "        from.x += radius + (extent + deviceScaleRatio) * (i - startFrameIndex);\n",
+     "        from.x += s_nanoemCellWidth * 0.5f + step * (i - startFrameIndex);\n")
+
+# geser garis hijau (dicek setelah semua baris digambar, supaya keyframe tetap bisa diklik)
+_one(_tl, "    ImGui::PopStyleVar(4);\n    if (ImGui::IsWindowFocused()) {\n        m_draggingMarkerPanelRect",
+     """    ImGui::PopStyleVar(4);
+    const bool wasScrubbing = s_nanoemScrub;
+    const nanoem_f32_t mouseX = ImGui::GetIO().MousePos.x;
+    if (s_nanoemScrub && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        s_nanoemScrub = false;
+    }
+    else if (!s_nanoemScrub && !project->isPlaying() && !m_draggingTimelineScrollBar && ImGui::IsWindowHovered() &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !ImGui::IsAnyItemHovered()) {
+        const nanoem_f32_t lineX = originX + step * (frameIndex - startFrameIndex);
+        if (mouseX >= lineX - extent && mouseX <= lineX + extent) {
+            s_nanoemScrub = true;
+            s_nanoemScrubStart = startFrameIndex;
+            s_nanoemScrubLast = frameIndex;
+        }
+    }
+    if (s_nanoemScrub && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        const nanoem_f32_t position = s_nanoemScrubStart + (mouseX - originX) / step + 0.5f;
+        const nanoem_u32_t target = position > 0 ? static_cast<nanoem_u32_t>(position) : 0;
+        if (target != s_nanoemScrubLast) {
+            s_nanoemScrubLast = target;
+            addLazyExecutionCommand(nanoem_new(LazySetFrameIndexCommand(target)));
+        }
+        /* geser tampilan kalau jari/mouse sampai di tepi */
+        const nanoem_f32_t left = ImGui::GetWindowPos().x;
+        if (mouseX > left + ImGui::GetWindowWidth() - step) {
+            s_nanoemScrubStart++;
+        }
+        else if (mouseX < left + step && s_nanoemScrubStart > 0) {
+            s_nanoemScrubStart--;
+        }
+    }
+    const bool scrubbing = wasScrubbing || s_nanoemScrub;
+    if (ImGui::IsWindowFocused()) {
+        m_draggingMarkerPanelRect""")
+_one(_tl, "ImGui::GetMouseDragDelta().x / extent, f;", "ImGui::GetMouseDragDelta().x / step, f;")
+_one(_tl, "        else if (!m_draggingTimelineScrollBar && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {\n            const ImVec2 delta",
+     "        else if (!scrubbing && !m_draggingTimelineScrollBar && ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {\n            const ImVec2 delta")
+_one(_tl, "    if ((isMarkerWindowHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) || haveAnySelection) {",
+     "    if ((!scrubbing && isMarkerWindowHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left)) || haveAnySelection) {")
+_one(_tl, "    const ImVec2 dummyRhombusSize(extent, 0);\n", "    const ImVec2 dummyRhombusSize(s_nanoemCellWidth, 0);\n")
+_one(_tl, "    offsetFrom.x += radius;\n    offsetFrom.y += radius;\n    RhombusReactionType reaction = kRhombusReactionNone;\n",
+     "    offsetFrom.x += s_nanoemCellWidth * 0.5f;\n    offsetFrom.y += radius;\n"
+     "    radius = glm::min(radius, s_nanoemCellWidth * 0.5f);\n    RhombusReactionType reaction = kRhombusReactionNone;\n")
+print("OK: timeline bisa digeser dan diskalakan")
+
+# 32. Ekspor gambar: pose/kamera yang belum di-Register tetap dipakai (hasil = yang terlihat di layar).
+#     Aslinya ekspor ditolak, karena proses capture memuat ulang motion dan pose itu hilang.
+def _swap(path, old, new, count=1):
+    with open(path) as f:
+        src = f.read()
+    assert src.count(old) == count, "Target ekspor gambar tidak cocok di %s: %r" % (path, old)
+    with open(path, "w") as f:
+        f.write(src.replace(old, new))
+
+_cap = "emapp/src/internal/CapturingPassState.cc"
+_swap(_cap, "    project->seek(m_startFrameIndex, true);\n    project->restart(m_startFrameIndex);\n",
+      "    if (!keepsPose()) {\n        project->seek(m_startFrameIndex, true);\n        project->restart(m_startFrameIndex);\n    }\n")
+# ganti mode physics juga memuat ulang motion, jadi dilewati
+_swap(_cap, "    project->setPhysicsSimulationMode(\n        project->physicsEngine()",
+      "    if (!keepsPose()) project->setPhysicsSimulationMode(\n        project->physicsEngine()")
+_swap(_cap, "project->restoreState(m_saveState, true);", "project->restoreState(m_saveState, !keepsPose());")
+_swap(_cap, "        project->restart(project->currentLocalFrameIndex());\n",
+      "        if (!keepsPose()) {\n            project->restart(project->currentLocalFrameIndex());\n        }\n")
+_swap("emapp/src/BaseApplicationService.cc",
+      "            if (!dirty) {\n                internal::CapturingPassAsImageState *state =",
+      "#if defined(__ANDROID__)\n            dirty = false;\n#endif\n"
+      "            if (!dirty) {\n                internal::CapturingPassAsImageState *state =")
+_hdr = "emapp/include/emapp/internal/CapturingPassState.h"
+_swap(_hdr, "    virtual void restore(Project *project);\n",
+      "    virtual void restore(Project *project);\n    virtual bool keepsPose() const { return false; }\n")
+_swap(_hdr, "    void addExportImageDialog(Project *project);\n",
+      "    void addExportImageDialog(Project *project);\n"
+      "#if defined(__ANDROID__)\n    bool keepsPose() const NANOEM_DECL_OVERRIDE { return true; }\n#endif\n")
+print("OK: ekspor gambar memakai pose yang terlihat")
