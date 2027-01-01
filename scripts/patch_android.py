@@ -3588,3 +3588,119 @@ _src = (_src[:_i] +
 with open(_win, "w") as f:
     f.write(_src)
 print("OK: Timeline Audio ditambahkan")
+
+
+# 34. From/To tidak kembali ke durasi project saat pindah frame, dan ekspor video punya pilihan From/To + FPS
+_pj = "emapp/src/Project.cc"
+# penyebab: setiap seek memanggil setBaseDuration(), yang menimpa To dengan durasi project
+_swap(_pj, "    m_playingSegment.m_to = glm::max(m_playingSegment.m_to, newDuration);\n",
+      "    if (!m_playingSegment.m_enableTo) {\n"
+      "        m_playingSegment.m_to = glm::max(m_playingSegment.m_to, newDuration);\n"
+      "    }\n")
+_swap(_pj, "    m_playingSegment.m_to = m_selectionSegment.m_to = m_baseDuration = kMinimumBaseDuration;\n",
+      "    m_selectionSegment.m_to = m_baseDuration = kMinimumBaseDuration;\n"
+      "    if (!m_playingSegment.m_enableTo) {\n"
+      "        m_playingSegment.m_to = kMinimumBaseDuration;\n"
+      "    }\n")
+_swap("emapp/src/internal/ImGuiWindow.cc", "        segment.m_to = std::max(s_tl.a, s_tl.b);\n",
+      "        segment.m_to = std::max(s_tl.a, s_tl.b);\n        segment.m_enableFrom = segment.m_enableTo = true;\n")
+
+_cap = "emapp/src/internal/CapturingPassState.cc"
+_swap(_cap, "CapturingPassState::ImageBlitter::ImageBlitter(",
+      "static int s_nanoemVideoFps = 60; /* FPS video hasil: 30 atau 60 */\n\nCapturingPassState::ImageBlitter::ImageBlitter(")
+_swap(_cap, "const nanoem_u32_t fps = 60;", "const nanoem_u32_t fps = s_nanoemVideoFps;", 2)
+
+# kolom rentang di kanan atas dipindah ke samping centang, ditambah pilihan FPS
+with open(_cap) as f:
+    _src = f.read()
+_i = _src.index("    ImGui::Columns(3);\n    ImGui::PushItemWidth(-1);\n    if (drawResolutionCombo(project) && m_plugin) {")
+_j = _src.index("    if (applicationPtr->hasVideoRecorder()) {", _i)
+_block = _src[_i:_j].replace("ImGui::Columns(3);", "ImGui::Columns(2);", 1)
+_a = _block.index("    ImGui::NextColumn();\n    ImGui::PushItemWidth(-1);\n    ImGui::TextUnformatted(translator->translate(\"nanoem.window.dialog.export.video.range\"));")
+_b = _block.index("    ImGui::Columns(1);\n", _a)
+_block = _block[:_a] + _block[_b:]
+_a = _block.index("    ImGui::Columns(1);\n") + len("    ImGui::Columns(1);\n")
+_block = _block[:_a] + "    ImGui::Columns(2);\n" + _block[_a:] + r'''    ImGui::NextColumn();
+    {
+        const int last = static_cast<int>(project->duration());
+        const float half = ImGui::GetContentRegionAvail().x * 0.5f - ImGui::GetStyle().ItemSpacing.x;
+        ImGui::PushItemWidth(half);
+        bool changed = ImGui::DragInt("##export.from", &m_exportFrameIndexRange.first, 1.0f, 0,
+            m_exportFrameIndexRange.second, "From: %d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::SameLine();
+        changed |= ImGui::DragInt("##export.to", &m_exportFrameIndexRange.second, 1.0f,
+            m_exportFrameIndexRange.first, last, "To: %d", ImGuiSliderFlags_AlwaysClamp);
+        ImGui::PopItemWidth();
+        if (changed && m_plugin) {
+            const nanoem_frame_index_t duration = m_exportFrameIndexRange.second - m_exportFrameIndexRange.first;
+            Error error;
+            m_plugin->setOption(NANOEM_APPLICATION_PLUGIN_ENCODER_OPTION_DURATION, duration, error);
+            m_reloadLayout = true;
+        }
+        ImGui::TextUnformatted("FPS video:");
+        ImGui::SameLine();
+        ImGui::RadioButton("30 FPS", &s_nanoemVideoFps, 30);
+        ImGui::SameLine();
+        ImGui::RadioButton("60 FPS", &s_nanoemVideoFps, 60);
+    }
+    ImGui::Columns(1);
+'''
+_src = _src[:_i] + _block + _src[_j:]
+with open(_cap, "w") as f:
+    f.write(_src)
+
+# 30 FPS: simulasi tetap 60 langkah/detik, yang disimpan setiap gambar kedua beserta audio 1/30 detik
+_swap(_cap, "        const Project *project = stateController()->currentProject();\n        const IAudioPlayer *audioPlayer = project->audioPlayer();\n",
+      "        const nanoem_frame_index_t divisor = 60 / s_nanoemVideoFps;\n"
+      "        if (videoPTS % divisor != 0) {\n"
+      "            setLastVideoPTS(videoPTS);\n"
+      "            return true;\n"
+      "        }\n"
+      "        const Project *project = stateController()->currentProject();\n        const IAudioPlayer *audioPlayer = project->audioPlayer();\n")
+_swap(_cap, "            ByteArray slice(bufferSize);\n            memcpy(slice.data(), samplesPtr->data() + offset, glm::min(rest, bufferSize));\n",
+      "            ByteArray slice(bufferSize * divisor);\n            memcpy(slice.data(), samplesPtr->data() + offset, glm::min(rest, slice.size()));\n")
+_swap(_cap, "encodeAudioFrame(nanoem_frame_index_t(videoPTS), slice", "encodeAudioFrame(nanoem_frame_index_t(videoPTS / divisor), slice")
+_swap(_cap, "encodeVideoFrame(videoPTS, frameData.data()", "encodeVideoFrame(videoPTS / divisor, frameData.data()")
+print("OK: From/To menetap; dialog ekspor punya From/To dan FPS")
+
+
+# 35. Kurva tulang dan kamera: hitung halus (bukan titik terdekat) dan tiap jenis gerak memakai kurvanya sendiri
+_bz = "emapp/src/BezierCurve.cc"
+with open(_bz) as f:
+    _src = f.read()
+_i = _src.index("BezierCurve::value(nanoem_f32_t value) const NANOEM_DECL_NOEXCEPT\n{\n")
+_j = _src.index("nanoem_frame_index_t\nBezierCurve::length()", _i)
+_src = _src[:_i] + r'''BezierCurve::value(nanoem_f32_t value) const NANOEM_DECL_NOEXCEPT
+{
+    /* cari t yang posisi x-nya sama dengan value (x selalu naik), lalu kembalikan y */
+    const Vector2 c0(m_c0), c1(m_c1);
+    const nanoem_f32_t x = glm::clamp(value, 0.0f, 1.0f) * kP1.x;
+    nanoem_f32_t low = 0.0f, high = 1.0f;
+    for (int i = 0; i < 24; i++) {
+        const nanoem_f32_t t = (low + high) * 0.5f, it = 1.0f - t;
+        if (3.0f * it * it * t * c0.x + 3.0f * it * t * t * c1.x + t * t * t * kP1.x < x) {
+            low = t;
+        }
+        else {
+            high = t;
+        }
+    }
+    const nanoem_f32_t t = (low + high) * 0.5f, it = 1.0f - t;
+    return (3.0f * it * it * t * c0.y + 3.0f * it * t * t * c1.y + t * t * t * kP1.y) / kP1.y;
+}
+
+''' + _src[_j:]
+with open(_bz, "w") as f:
+    f.write(_src)
+
+# cache lama hanya berkunci keyframe, jadi kurva pertama (mis. posisi X) dipakai juga oleh Y, Z, dan putaran.
+# Sekarang hanya cache berdasarkan bentuk kurva + jarak frame yang dipakai.
+for _p in ("emapp/src/Motion.cc", "emapp/src/PerspectiveCamera.cc"):
+    _swap(_p, "    if (it != m_keyframeBezierCurves.end()) {\n", "    if (false && it != m_keyframeBezierCurves.end()) {\n")
+    with open(_p) as f:
+        _src = f.read()
+    _line = "m_keyframeBezierCurves.insert(tinystl::make_pair(next, curve));\n"
+    assert _src.count(_line) == 2, "Target cache kurva tidak cocok di " + _p
+    with open(_p, "w") as f:
+        f.write(_src.replace(_line, "/* tidak disimpan per keyframe */\n"))
+print("OK: kurva tulang dan kamera diperbaiki")
