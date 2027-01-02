@@ -447,4 +447,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "NanoEM Android build ${{ github.run_number }}" \
-            --notes "APK arm64-v8a"
+            --notes-file CATATAN_RILIS.md \
+            --prerelease

@@ -1,0 +1,39 @@
+name: Hapus release lama
+
+on:
+  workflow_dispatch:
+    inputs:
+      sisakan:
+        description: "Jumlah release TERBARU yang disimpan (0 = hapus semua)"
+        required: true
+        default: "1"
+      konfirmasi:
+        description: "Ketik HAPUS untuk benar-benar menghapus (selain itu hanya menampilkan daftar)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  hapus:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SISAKAN: ${{ inputs.sisakan }}
+      KONFIRMASI: ${{ inputs.konfirmasi }}
+    steps:
+      - name: Hapus release beserta tag-nya
+        run: |
+          set -eo pipefail
+          case "$SISAKAN" in ''|*[!0-9]*) echo "sisakan harus angka"; exit 1;; esac
+          gh release list --limit 500 --json tagName --jq '.[].tagName' | tail -n +$((10#$SISAKAN + 1)) > daftar.txt
+          echo "Akan dihapus: $(wc -l < daftar.txt) release"
+          cat daftar.txt
+          if [ "$KONFIRMASI" != "HAPUS" ]; then
+            echo "Mode lihat saja, tidak ada yang dihapus."
+            exit 0
+          fi
+          while read -r tag; do
+            gh release delete "$tag" --yes --cleanup-tag
+          done < daftar.txt
