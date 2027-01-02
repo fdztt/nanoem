@@ -111,6 +111,7 @@ jobs:
              python3 scripts/patch_tambahan.py
              python3 scripts/patch_camera_mode.py
              python3 scripts/patch_camera_fix.py
+             python3 scripts/patch_camera_split.py
 
       - name: Kumpulkan source (setelah patch) untuk diperiksa
         run: zip -qr source-cek.zip sapp emapp/src emapp/include -x '*/protoc/*'
