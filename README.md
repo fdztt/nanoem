@@ -2,7 +2,19 @@
 
 Port Android tidak resmi dari [nanoem](https://github.com/hkrn/nanoem) karya hkrn, aplikasi animasi model MMD.
 
-Info terkini per **1 Januari 2027**.
+Port ini dikerjakan dengan izin pembuat nanoem. Ini bukan rilis resmi, jadi **laporkan bug port Android di repository ini**, bukan ke proyek nanoem asli.
+
+Info terkini per **2 Januari 2027**.
+
+## Mode Kamera (baru)
+
+Gaya Mine-imator. Ketuk **Mode Kamera** di atas viewport.
+
+- Sudut pandang editor terpisah dari kamera animasi.
+- Kamera tampil sebagai objek 3D dengan gizmo geser dan putar.
+- Jendela **Pandangan Kamera** berisi pratinjau, posisi, rotasi, dan FOV.
+- Ketuk **Simpan keyframe kamera** sebelum pindah frame, supaya perubahan tidak hilang.
+- Scene dirender dua kali saat mode aktif, jadi FPS bisa turun.
 
 ## Perubahan terbaru
 
@@ -76,3 +88,28 @@ Video diekspor sebagai MP4 30 atau 60 fps. Jangan pindah aplikasi atau mengubah 
 ## Lisensi
 
 Mengikuti lisensi nanoem asli. Lihat `LICENSE.md`.
+
+## Build
+
+APK dibuat lewat GitHub Actions (`.github/workflows/android.yml`). Patch dijalankan berurutan:
+
+1. `scripts/patch_android.py`
+2. `scripts/patch_bone_panel.py`
+3. `scripts/patch_gizmo3d.py`
+4. `scripts/patch_tambahan.py`
+5. `scripts/patch_camera_mode.py`
+6. `scripts/patch_camera_fix.py`
+
+Patch baru ditambahkan di urutan paling bawah.
+
+## Melaporkan bug
+
+Buat Issue berisi tipe HP, versi Android, langkah memunculkan bug, screenshot, dan `nanoem_debug.log`. Hapus log lama sebelum mengulang bug. Log memuat nama file dan folder di HP Anda, jadi periksa dulu sebelum diunggah.
+
+## Kredit dan lisensi
+
+- [nanoem](https://github.com/hkrn/nanoem) karya **hkrn**.
+- Komponen `nanoem` berlisensi [MIT](LICENSE.MIT).
+- Komponen `emapp`, `sapp`, `glfw`, `win32`, dan `macos` berlisensi [MPL](LICENSE.MPL).
+
+Model, motion, dan audio mengikuti aturan pembuatnya masing-masing dan bukan bagian dari lisensi di atas.
