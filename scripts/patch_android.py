@@ -4728,3 +4728,124 @@ if _s.count(_old) == 1:
 else:
     print("PERINGATAN: createShape tidak cocok, badan TIDAK ditebalkan")
 
+
+
+# Perbaikan crash SIGSEGV saat memuat WAV: data disalin 12 byte melewati ujung buffer.
+# Panjang hasil tetap sama (kunci timeline lama tidak berubah), kekurangannya diisi nol.
+_bap = "emapp/src/BaseAudioPlayer.cc"
+_old = "            succeeded = loadAllLinearPCMSamples(sampleDataPtr, sampleDataSize + sizeof(WAVHeader), error);\n"
+_new = """            ByteArray samples(sampleDataSize + sizeof(WAVHeader));
+            memset(samples.data(), 0, samples.size());
+            const nanoem_rsize_t available = bytes.data() + bytes.size() - sampleDataPtr;
+            memcpy(samples.data(), sampleDataPtr, glm::min(available, nanoem_rsize_t(samples.size())));
+            succeeded = loadAllLinearPCMSamples(samples.data(), samples.size(), error);
+"""
+with open(_bap) as f:
+    _s = f.read()
+assert _s.count(_old) == 1, "Target perbaikan crash audio tidak cocok"
+with open(_bap, "w") as f:
+    f.write(_s.replace(_old, _new))
+print("OK: crash saat memuat WAV diperbaiki")
+
+
+# Perbaikan From/To: angka ketikan yang di luar batas dijepit, tidak lagi lolos atau tertukar.
+_w = "emapp/src/internal/ImGuiWindow.cc"
+_swap(_w, "        segment.m_enableFrom = true;\n        project->setPlayingSegment(segment);\n        s_startEdited = false;\n",
+      "        segment.m_enableFrom = true;\n"
+      "        const nanoem_frame_index_t length = project->duration();\n"
+      "        segment.m_from = glm::min(segment.m_from, segment.m_enableTo ? glm::min(segment.m_to, length) : length);\n"
+      "        segment.m_to = glm::max(segment.m_to, segment.m_from);\n"
+      "        project->setPlayingSegment(segment);\n        s_startEdited = false;\n")
+_swap(_w, "        segment.m_enableTo = true;\n        project->setPlayingSegment(segment);\n        s_endEdited = false;\n",
+      "        segment.m_enableTo = true;\n"
+      "        segment.m_to = glm::min(glm::max(segment.m_to, segment.m_enableFrom ? segment.m_from : 0), project->duration());\n"
+      "        segment.m_from = glm::min(segment.m_from, segment.m_to);\n"
+      "        project->setPlayingSegment(segment);\n        s_endEdited = false;\n")
+print("OK: From/To dijepit ke batas")
+
+# Area From/To ala Mine-imator: tahan klik kanan di penggaris "Objek" lalu geser.
+# Klik kanan tanpa geser di penggaris menghapus area.
+_swap(_w, "static bool s_nanoemScrub = false;\n",
+      "static bool s_nanoemScrub = false;\n"
+      "static bool s_rangeDrag = false, s_rangeMoved = false, s_rangeBlockMenu = false;\n"
+      "static nanoem_u32_t s_rangeAnchor = 0;\n")
+
+# logika dan gambar di penggaris
+_swap(_w, '                draw->PushClipRect(ImVec2(left, pos.y), end, true);\n', r'''                draw->PushClipRect(ImVec2(left, pos.y), end, true);
+                {
+                    const ImGuiIO &io = ImGui::GetIO();
+                    const float value = s_mtStart + (io.MousePos.x - s_mtOriginX) / s_mtStep + 0.5f;
+                    const nanoem_frame_index_t length = project->duration();
+                    const nanoem_frame_index_t under =
+                        value > 0 ? glm::min(static_cast<nanoem_frame_index_t>(value), length) : 0;
+                    s_rangeBlockMenu = false;
+                    if (!s_rangeDrag && !project->isPlaying() && ImGui::IsItemHovered() && io.MousePos.x >= left &&
+                        ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+                        s_rangeDrag = true;
+                        s_rangeMoved = false;
+                        s_rangeAnchor = under;
+                        s_nanoemScrubStart = s_mtStart;
+                    }
+                    if (s_rangeDrag) {
+                        s_rangeBlockMenu = true;
+                        s_rangeMoved = s_rangeMoved || under != s_rangeAnchor;
+                        TimelineSegment range(project->playingSegment());
+                        if (s_rangeMoved) {
+                            range.m_from = glm::min(under, s_rangeAnchor);
+                            range.m_to = glm::max(under, s_rangeAnchor);
+                            range.m_enableFrom = range.m_enableTo = true;
+                            project->setPlayingSegment(range);
+                        }
+                        /* tampilan ikut bergeser kalau kursor sampai di tepi, mentok di akhir project */
+                        if (io.MousePos.x > end.x - s_mtStep * 2 && under < length) {
+                            s_nanoemScrubStart++;
+                        }
+                        else if (io.MousePos.x < left + s_mtStep * 2 && s_nanoemScrubStart > 0) {
+                            s_nanoemScrubStart--;
+                        }
+                        if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) || project->isPlaying()) {
+                            /* tanpa geser, atau panjangnya nol: hapus area */
+                            if (!s_rangeMoved || under == s_rangeAnchor) {
+                                range.m_from = 0;
+                                range.m_to = length;
+                                range.m_enableFrom = range.m_enableTo = false;
+                                project->setPlayingSegment(range);
+                            }
+                            s_rangeDrag = false;
+                        }
+                    }
+                    const TimelineSegment shown(project->playingSegment());
+                    if (shown.m_enableFrom || shown.m_enableTo) {
+                        const float a = s_mtOriginX + s_mtStep * (float(shown.frameIndexFrom()) - s_mtStart),
+                                    b = s_mtOriginX + s_mtStep * (float(shown.frameIndexTo(length)) - s_mtStart);
+                        draw->AddRectFilled(ImVec2(a, pos.y), ImVec2(b, end.y), IM_COL32(80, 140, 255, 110));
+                        draw->AddLine(ImVec2(a, pos.y), ImVec2(a, end.y), IM_COL32(140, 190, 255, 255), 3);
+                        draw->AddLine(ImVec2(b, pos.y), ImVec2(b, end.y), IM_COL32(140, 190, 255, 255), 3);
+                    }
+                }
+''')
+
+# tampilan grid dikunci selama area digeser
+_swap(_w, "    if (s_nanoemScrub) {\n        startFrameIndex = s_nanoemScrubStart;\n",
+      "    if (s_nanoemScrub || s_rangeDrag) {\n        startFrameIndex = s_nanoemScrubStart;\n")
+# area juga terlihat di baris keyframe
+_swap(_w, "    s_mtStart = startFrameIndex;\n    const bool wasScrubbing = s_nanoemScrub;\n", r'''    s_mtStart = startFrameIndex;
+    {
+        const TimelineSegment shown(project->playingSegment());
+        if (shown.m_enableFrom || shown.m_enableTo) {
+            const float a = originX + step * (float(shown.frameIndexFrom()) - startFrameIndex),
+                        b = originX + step * (float(shown.frameIndexTo(project->duration())) - startFrameIndex),
+                        top = ImGui::GetWindowPos().y, bottom = top + ImGui::GetWindowHeight();
+            ImDrawList *area = ImGui::GetWindowDrawList();
+            area->AddRectFilled(ImVec2(a, top), ImVec2(b, bottom), IM_COL32(80, 140, 255, 40));
+            area->AddLine(ImVec2(a, top), ImVec2(a, bottom), IM_COL32(140, 190, 255, 200), 2);
+            area->AddLine(ImVec2(b, top), ImVec2(b, bottom), IM_COL32(140, 190, 255, 200), 2);
+        }
+    }
+    const bool wasScrubbing = s_nanoemScrub;
+''')
+# menu keyframe tidak ikut terbuka saat geseran area dilepas di atas grid
+_swap(_w, "        if (ImGui::IsWindowHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !project->isPlaying()) {\n",
+      "        if (ImGui::IsWindowHovered() && ImGui::IsMouseReleased(ImGuiMouseButton_Right) && !project->isPlaying() &&\n"
+      "            !s_rangeBlockMenu) {\n")
+print("OK: area From/To di penggaris timeline")
