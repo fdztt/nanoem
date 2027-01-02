@@ -12,7 +12,7 @@ Gaya Mine-imator. Ketuk **Mode Kamera** di atas viewport.
 
 - Sudut pandang editor terpisah dari kamera animasi.
 - Kamera tampil sebagai objek 3D dengan gizmo geser dan putar.
-- Jendela **Pandangan Kamera** berisi pratinjau, posisi, rotasi, dan FOV.
+- Panel **Pandangan Kamera** di kiri viewport berisi pratinjau, posisi, rotasi, dan FOV.
 - Ketuk **Simpan keyframe kamera** sebelum pindah frame, supaya perubahan tidak hilang.
 - Scene dirender dua kali saat mode aktif, jadi FPS bisa turun.
 
@@ -99,6 +99,7 @@ APK dibuat lewat GitHub Actions (`.github/workflows/android.yml`). Patch dijalan
 4. `scripts/patch_tambahan.py`
 5. `scripts/patch_camera_mode.py`
 6. `scripts/patch_camera_fix.py`
+7. `scripts/patch_camera_split.py`
 
 Patch baru ditambahkan di urutan paling bawah.
 
