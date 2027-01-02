@@ -100,6 +100,7 @@ APK dibuat lewat GitHub Actions (`.github/workflows/android.yml`). Patch dijalan
 5. `scripts/patch_camera_mode.py`
 6. `scripts/patch_camera_fix.py`
 7. `scripts/patch_camera_split.py`
+8. `scripts/patch_camera_flush.py`
 
 Patch baru ditambahkan di urutan paling bawah.
 
